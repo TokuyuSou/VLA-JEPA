@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "libero_spatial",
+  "tasks": [
+    {"task_id": 0, "dataset_task_index": 4, "instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate", "oracle": "oracles/libero_spatial_task0_stride1", "features": "latent_predictor/libero_spatial_task0/features"},
+    {"task_id": 1, "dataset_task_index": 7, "instruction": "pick up the black bowl next to the ramekin and place it on the plate", "oracle": "oracles/libero_spatial_task1_stride1", "features": "latent_predictor/libero_spatial_task1/features"},
+    {"task_id": 2, "dataset_task_index": 8, "instruction": "pick up the black bowl from table center and place it on the plate", "oracle": "oracles/libero_spatial_task2_stride1", "features": "latent_predictor/libero_spatial_task2/features"},
+    {"task_id": 3, "dataset_task_index": 5, "instruction": "pick up the black bowl on the cookie box and place it on the plate", "oracle": "oracles/libero_spatial_task3_stride1", "features": "latent_predictor/libero_spatial_task3/features"},
+    {"task_id": 4, "dataset_task_index": 1, "instruction": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate", "oracle": "oracles/libero_spatial_task4_stride1", "features": "latent_predictor/libero_spatial_task4/features"},
+    {"task_id": 5, "dataset_task_index": 2, "instruction": "pick up the black bowl on the ramekin and place it on the plate", "oracle": "oracles/libero_spatial_task5_stride1", "features": "latent_predictor/libero_spatial_task5/features"},
+    {"task_id": 6, "dataset_task_index": 0, "instruction": "pick up the black bowl next to the cookie box and place it on the plate", "oracle": "oracles/libero_spatial_task6_stride1", "features": "latent_predictor/libero_spatial_task6/features"},
+    {"task_id": 7, "dataset_task_index": 3, "instruction": "pick up the black bowl on the stove and place it on the plate", "oracle": "oracles/libero_spatial_task7_stride1", "features": "latent_predictor/libero_spatial_task7/features"},
+    {"task_id": 8, "dataset_task_index": 6, "instruction": "pick up the black bowl next to the plate and place it on the plate", "oracle": "oracles/libero_spatial_task8_stride1", "features": "latent_predictor/libero_spatial_task8/features"},
+    {"task_id": 9, "dataset_task_index": 9, "instruction": "pick up the black bowl on the wooden cabinet and place it on the plate", "oracle": "oracles/libero_spatial_task9_stride1", "features": "latent_predictor/libero_spatial_task9/features"}
+  ]
+}

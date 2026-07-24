@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "name": "libero_goal",
+  "tasks": [
+    {"task_id": 0, "dataset_task_index": 9, "instruction": "open the middle drawer of the cabinet", "oracle": "oracles/libero_goal_task0_stride1", "features": "latent_predictor/libero_goal_task0/features"},
+    {"task_id": 1, "dataset_task_index": 7, "instruction": "put the bowl on the stove", "oracle": "oracles/libero_goal_task1_stride1", "features": "latent_predictor/libero_goal_task1/features"},
+    {"task_id": 2, "dataset_task_index": 4, "instruction": "put the wine bottle on top of the cabinet", "oracle": "oracles/libero_goal_task2_stride1", "features": "latent_predictor/libero_goal_task2/features"},
+    {"task_id": 3, "dataset_task_index": 2, "instruction": "open the top drawer and put the bowl inside", "oracle": "oracles/libero_goal_task3_stride1", "features": "latent_predictor/libero_goal_task3/features"},
+    {"task_id": 4, "dataset_task_index": 8, "instruction": "put the bowl on top of the cabinet", "oracle": "oracles/libero_goal_task4_stride1", "features": "latent_predictor/libero_goal_task4/features"},
+    {"task_id": 5, "dataset_task_index": 5, "instruction": "push the plate to the front of the stove", "oracle": "oracles/libero_goal_task5_stride1", "features": "latent_predictor/libero_goal_task5/features"},
+    {"task_id": 6, "dataset_task_index": 3, "instruction": "put the cream cheese in the bowl", "oracle": "oracles/libero_goal_task6_stride1", "features": "latent_predictor/libero_goal_task6/features"},
+    {"task_id": 7, "dataset_task_index": 6, "instruction": "turn on the stove", "oracle": "oracles/libero_goal_task7_stride1", "features": "latent_predictor/libero_goal_task7/features"},
+    {"task_id": 8, "dataset_task_index": 0, "instruction": "put the bowl on the plate", "oracle": "oracles/libero_goal_task8_stride1", "features": "latent_predictor/libero_goal_task8/features"},
+    {"task_id": 9, "dataset_task_index": 1, "instruction": "put the wine bottle on the rack", "oracle": "oracles/libero_goal_task9_stride1", "features": "latent_predictor/libero_goal_task9/features"}
+  ]
+}

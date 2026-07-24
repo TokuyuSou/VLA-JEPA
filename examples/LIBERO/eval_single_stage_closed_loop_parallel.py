@@ -1,0 +1,181 @@
+"""Shard single-stage or TMT closed-loop evaluation across workers and merge."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from examples.LIBERO.eval_libero_parallel import read_jsonl, split_range, write_json
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=10095)
+    parser.add_argument("--task-suite", default="libero_10")
+    parser.add_argument("--task-id", type=int, default=0)
+    parser.add_argument("--start-trial", type=int, default=0)
+    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--skip-rate", type=float, required=True)
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--num-steps-wait", type=int, default=10)
+    parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument(
+        "--backend",
+        choices=("single_stage", "tmt"),
+        default="single_stage",
+        help="single-episode evaluator; the default preserves the existing behavior",
+    )
+    args = parser.parse_args()
+
+    if args.trials <= 0:
+        raise ValueError("trials must be positive")
+    if not 1 <= args.workers <= 8:
+        raise ValueError("workers must be in [1, 8]; use 2 on a shared server")
+    if not 0.0 <= args.skip_rate <= 1.0:
+        raise ValueError("skip-rate must be in [0, 1]")
+
+    output = args.output.resolve()
+    if output.exists() and any(output.iterdir()):
+        raise FileExistsError(f"refusing to overwrite non-empty output: {output}")
+    output.mkdir(parents=True, exist_ok=True)
+    videos = output / "videos"
+    shards_root = output / "shards"
+    videos.mkdir()
+    shards_root.mkdir()
+
+    shards = split_range(args.start_trial, args.trials, args.workers)
+    evaluator_name = {
+        "single_stage": "eval_single_stage_closed_loop.py",
+        "tmt": "eval_tmt_closed_loop.py",
+    }[args.backend]
+    evaluator = Path(__file__).with_name(evaluator_name)
+    processes: list[subprocess.Popen] = []
+    logs = []
+    try:
+        for worker, (trial_start, trial_count) in enumerate(shards):
+            shard = shards_root / f"worker_{worker:02d}"
+            log = (output / f"worker_{worker:02d}.log").open("w", encoding="utf-8")
+            logs.append(log)
+            command = [
+                sys.executable,
+                str(evaluator),
+                "--host",
+                args.host,
+                "--port",
+                str(args.port),
+                "--task-suite",
+                args.task_suite,
+                "--task-id",
+                str(args.task_id),
+                "--trials",
+                str(trial_count),
+                "--start-trial",
+                str(trial_start),
+                "--skip-rate",
+                str(args.skip_rate),
+                "--seed",
+                str(args.seed),
+                "--num-steps-wait",
+                str(args.num_steps_wait),
+                "--max-steps",
+                str(args.max_steps),
+                "--output",
+                str(shard),
+            ]
+            processes.append(
+                subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True)
+            )
+
+        failures = []
+        for worker, process in enumerate(processes):
+            return_code = process.wait()
+            if return_code:
+                failures.append((worker, return_code))
+        if failures:
+            write_json(
+                output / "FAILED.json",
+                {"status": "failed", "workers": failures, "logs": [log.name for log in logs]},
+            )
+            raise RuntimeError(f"parallel evaluator workers failed: {failures}")
+    finally:
+        for log in logs:
+            log.close()
+
+    summaries = []
+    episodes = []
+    retrievals = []
+    for worker in range(len(shards)):
+        shard = shards_root / f"worker_{worker:02d}"
+        summaries.append(json.loads((shard / "summary.json").read_text(encoding="utf-8")))
+        episodes.extend(read_jsonl(shard / "episodes.jsonl"))
+        retrievals.extend(read_jsonl(shard / "retrievals.jsonl"))
+        for source in (shard / "videos").glob("*.mp4"):
+            destination = videos / source.name
+            if destination.exists():
+                raise FileExistsError(f"duplicate video while merging: {destination}")
+            source.replace(destination)
+
+    episodes.sort(key=lambda item: item["trial"])
+    expected = list(range(args.start_trial, args.start_trial + args.trials))
+    actual = [item["trial"] for item in episodes]
+    if actual != expected:
+        raise RuntimeError(f"merged trial indices differ: expected {expected}, got {actual}")
+    if len(list(videos.glob("*.mp4"))) != args.trials:
+        raise RuntimeError("video count does not match trial count")
+    retrievals.sort(key=lambda item: (item["trial"], item["query_step"]))
+
+    exact_queries = sum(item["usage"]["exact_queries"] for item in summaries)
+    local_queries = sum(item["usage"]["local_queries"] for item in summaries)
+    exact_steps = sum(item["usage"]["exact_steps"] for item in summaries)
+    local_steps = sum(item["usage"]["local_steps"] for item in summaries)
+    exact_seconds = sum(
+        item["usage"]["mean_exact_latency_seconds"] * item["usage"]["exact_queries"]
+        for item in summaries
+    )
+    local_seconds = sum(
+        item["usage"]["mean_local_latency_seconds"] * item["usage"]["local_queries"]
+        for item in summaries
+    )
+    successes = sum(item["success"] for item in episodes)
+    summary = dict(summaries[0])
+    summary.update(
+        {
+            "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "trials": len(episodes),
+            "successes": successes,
+            "success_rate": successes / len(episodes),
+            "start_trial": args.start_trial,
+            "parallel_workers": len(shards),
+            "usage": {
+                "exact_queries": exact_queries,
+                "local_queries": local_queries,
+                "effective_local_decision_rate": local_queries
+                / max(exact_queries + local_queries, 1),
+                "exact_steps": exact_steps,
+                "local_steps": local_steps,
+                "effective_local_step_rate": local_steps / max(exact_steps + local_steps, 1),
+                "mean_exact_latency_seconds": exact_seconds / max(exact_queries, 1),
+                "mean_local_latency_seconds": local_seconds / max(local_queries, 1),
+            },
+        }
+    )
+    write_json(output / "summary.json", summary)
+    with (output / "episodes.jsonl").open("w", encoding="utf-8") as stream:
+        for item in episodes:
+            stream.write(json.dumps(item) + "\n")
+    with (output / "retrievals.jsonl").open("w", encoding="utf-8") as stream:
+        for item in retrievals:
+            stream.write(json.dumps(item) + "\n")
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
