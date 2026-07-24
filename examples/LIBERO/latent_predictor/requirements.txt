@@ -1,0 +1,6 @@
+# Already present in the vla-jepa:ngc25.03 policy-server image.
+av>=12.0
+numpy>=1.26
+pyarrow>=14.0
+torch>=2.6
+transformers>=4.57

@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local runtime configuration and editor state
+.env
+.idea/
+.vscode/
+
+# Experiment artifacts must live in the external runtime directories.
+results/
+runs/
+checkpoints/
+*.log

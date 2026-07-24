@@ -280,6 +280,7 @@ class VLA_JEPA(baseframework):
         batch_images: List[List[Image.Image]],  # Batch of PIL Image list as [view1, view2]
         instructions: List[str],
         state: Optional[np.ndarray] = None,
+        output_mode: str = "actions",
         **kwargs: str,
     ) -> np.ndarray:
         """
@@ -311,7 +312,12 @@ class VLA_JEPA(baseframework):
             images=batch_images, 
             instructions=instructions,
             prompt_replace_dict={"{actions}":self.replace_prompt, "{e_actions}":self.embodied_replace_prompt})
-        
+
+        action_indices = torch.isin(
+            qwen_inputs['input_ids'],
+            torch.tensor(self.action_token_ids, device=qwen_inputs['input_ids'].device),
+        )
+        action_indices = action_indices.nonzero(as_tuple=True)
         embodied_action_indices = torch.isin(qwen_inputs['input_ids'], torch.tensor([self.embodied_action_token_id], device=qwen_inputs['input_ids'].device))
         #embodied_action_indices = ~torch.isin(qwen_inputs['input_ids'], torch.tensor(self.action_token_ids, device=qwen_inputs['input_ids'].device))
         embodied_action_indices = embodied_action_indices.nonzero(as_tuple=True)
@@ -326,7 +332,20 @@ class VLA_JEPA(baseframework):
             # last_hidden_state: [B, seq_len, H]
             last_hidden = qwenvl_outputs.hidden_states[-1]   # [B, L, H]
             B, _, H = last_hidden.shape
+            action_tokens = last_hidden[action_indices[0], action_indices[1], :].view(B, -1, H)
             embodied_action_tokens = last_hidden[embodied_action_indices[0], embodied_action_indices[1], :].view(B, -1, H)
+
+        if output_mode == "embodied_tokens":
+            return {
+                "embodied_action_tokens": embodied_action_tokens.to(
+                    dtype=torch.float32
+                ).detach().cpu().numpy(),
+            }
+        if output_mode != "actions":
+            raise ValueError(
+                f"Unsupported output_mode={output_mode!r}; expected 'actions' or "
+                "'embodied_tokens'"
+            )
 
         state = torch.from_numpy(np.array(state)).to(last_hidden.device, dtype=last_hidden.dtype) if state is not None else None
         # Step 4: Action Expert Forward and Loss
@@ -334,7 +353,11 @@ class VLA_JEPA(baseframework):
             pred_actions = self.action_model.predict_action(embodied_action_tokens, state)  # (B, chunk_len, action_dim)
 
         normalized_actions = pred_actions.detach().cpu().numpy()
-        return {"normalized_actions": normalized_actions, "embodied_action_tokens": embodied_action_tokens.to(dtype=torch.float32).detach().cpu().numpy()}
+        return {
+            "normalized_actions": normalized_actions,
+            "embodied_action_tokens": embodied_action_tokens.to(dtype=torch.float32).detach().cpu().numpy(),
+            "action_tokens": action_tokens.to(dtype=torch.float32).detach().cpu().numpy(),
+        }
 
 
 
