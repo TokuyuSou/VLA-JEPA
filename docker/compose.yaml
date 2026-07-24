@@ -1,0 +1,66 @@
+services:
+  vla-jepa:
+    container_name: vla-jepa
+    image: vla-jepa:ngc25.03
+
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        HOST_UID: ${HOST_UID}
+        HOST_GID: ${HOST_GID}
+
+    runtime: nvidia
+    network_mode: host
+    ipc: host
+    init: true
+    restart: unless-stopped
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${VLA_GPU}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
+
+      HOME: /persistent/home
+      HF_HOME: /persistent/cache/huggingface
+      HF_HUB_CACHE: /persistent/cache/huggingface/hub
+      HF_DATASETS_CACHE: /persistent/cache/huggingface/datasets
+      TORCH_HOME: /persistent/cache/torch
+      TORCH_EXTENSIONS_DIR: /persistent/cache/torch/extensions
+      TRITON_CACHE_DIR: /persistent/cache/triton
+      NVIDIA_CACHE_PATH: /persistent/cache/nvidia
+      PIP_CACHE_DIR: /persistent/cache/pip
+      PIP_CONSTRAINT: ""
+      TMPDIR: /persistent/tmp
+
+      TOKENIZERS_PARALLELISM: "false"
+      WANDB_MODE: disabled
+      NCCL_IB_DISABLE: "1"
+      NCCL_SOCKET_IFNAME: eth0
+      NCCL_BLOCKING_WAIT: "1"
+      NCCL_ASYNC_ERROR_HANDLING: "1"
+      NCCL_TIMEOUT: "1000"
+      FFMPEG_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    volumes:
+      - ${VLA_JEPA_ROOT:-/home/cao/VLA-JEPA}:/workspace/VLA-JEPA
+      - /home/cao/vla-jepa-runtime:/persistent
+      # Frozen visual encoder caches are shared read-only with the latent-predictor
+      # container. This avoids downloads and never writes model data to `/`.
+      - /home/cao/gr00t-libero/cache/huggingface/hub/models--theaiinstitute--theia-tiny-patch16-224-cddsv:/persistent/cache/huggingface/hub/models--theaiinstitute--theia-tiny-patch16-224-cddsv:ro
+      - /home/cao/gr00t-libero/cache/huggingface/hub/models--facebook--deit-tiny-patch16-224:/persistent/cache/huggingface/hub/models--facebook--deit-tiny-patch16-224:ro
+
+    working_dir: /workspace/VLA-JEPA
+
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      stack:
+        soft: 67108864
+        hard: 67108864
+
+    command: ["bash", "-lc", "sleep infinity"]

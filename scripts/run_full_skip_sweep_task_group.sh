@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/run_full_skip_sweep_task_group.sh
+    --method single|tmt_aux0 --task-suite NAME --task-id N --gpu N
+    [--port N] [--workers N] [--skips CSV] [--pca-dim N] [--dry-run]
+
+Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
+outputs are reused. Incomplete outputs created by an earlier attempt are archived
+before retrying. --pca-dim changes only the post-hoc Slot-PCA retrieval width for
+the single-stage method; its default remains 128.
+EOF
+}
+
+METHOD=""
+TASK_SUITE=""
+TASK_ID=""
+GPU_ID=""
+PORT=""
+WORKERS=8
+SKIPS_CSV="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0"
+PCA_DIM=128
+DRY_RUN=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --method) METHOD="${2:?missing value for --method}"; shift 2 ;;
+    --task-suite) TASK_SUITE="${2:?missing value for --task-suite}"; shift 2 ;;
+    --task-id) TASK_ID="${2:?missing value for --task-id}"; shift 2 ;;
+    --gpu) GPU_ID="${2:?missing value for --gpu}"; shift 2 ;;
+    --port) PORT="${2:?missing value for --port}"; shift 2 ;;
+    --workers) WORKERS="${2:?missing value for --workers}"; shift 2 ;;
+    --skips) SKIPS_CSV="${2:?missing value for --skips}"; shift 2 ;;
+    --pca-dim) PCA_DIM="${2:?missing value for --pca-dim}"; shift 2 ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$METHOD" in
+  single|tmt_aux0) ;;
+  *) echo "--method must be single or tmt_aux0" >&2; exit 2 ;;
+esac
+if [[ ! "$PCA_DIM" =~ ^[0-9]+$ ]] || (( PCA_DIM < 1 || PCA_DIM > 2048 )); then
+  echo "--pca-dim must be an integer in [1, 2048]" >&2
+  exit 2
+fi
+if [[ "$METHOD" != "single" && "$PCA_DIM" -ne 128 ]]; then
+  echo "--pca-dim applies only to --method single" >&2
+  exit 2
+fi
+case "$TASK_SUITE" in
+  libero_spatial) MAX_STEPS=250 ;;
+  libero_object) MAX_STEPS=280 ;;
+  libero_goal) MAX_STEPS=300 ;;
+  libero_10) MAX_STEPS=520 ;;
+  *) echo "unsupported --task-suite: $TASK_SUITE" >&2; exit 2 ;;
+esac
+if [[ ! "$TASK_ID" =~ ^[0-9]+$ ]] || (( TASK_ID < 0 || TASK_ID > 9 )); then
+  echo "--task-id must be in [0, 9]" >&2
+  exit 2
+fi
+if [[ ! "$GPU_ID" =~ ^[0-9]+$ ]]; then
+  echo "--gpu must be a non-negative integer" >&2
+  exit 2
+fi
+if [[ ! "$WORKERS" =~ ^[0-9]+$ ]] || (( WORKERS < 1 || WORKERS > 8 )); then
+  echo "--workers must be in [1, 8]" >&2
+  exit 2
+fi
+if [[ -z "$PORT" ]]; then
+  PORT=$((10720 + GPU_ID))
+fi
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1024 || PORT > 65535 )); then
+  echo "--port must be in [1024, 65535]" >&2
+  exit 2
+fi
+
+IFS=',' read -r -a REQUESTED_SKIPS <<< "$SKIPS_CSV"
+for skip in "${REQUESTED_SKIPS[@]}"; do
+  if [[ ! "$skip" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]]; then
+    echo "invalid skip rate in --skips: $skip" >&2
+    exit 2
+  fi
+done
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export VLA_JEPA_ROOT="$REPO_ROOT"
+POLICY_COMPOSE="${REPO_ROOT}/docker/compose.yaml"
+EVAL_COMPOSE="${REPO_ROOT}/docker/compose.libero.yaml"
+PYTHON_BIN="/persistent/envs/vla-jepa/bin/python"
+RUNTIME_HOST="/home/cao/vla-jepa-runtime"
+RESULT_HOST="/home/cao/vla-jepa-libero-runtime"
+VLA_CHECKPOINT="/persistent/models/VLA-JEPA-release/LIBERO/checkpoints/VLA-JEPA-LIBERO.pt"
+TASK_NAME="${TASK_SUITE}_task${TASK_ID}"
+SUITE_TAG="${TASK_SUITE#libero_}"
+TASK_PADDED="$(printf '%02d' "$TASK_ID")"
+
+if [[ "$METHOD" == "single" ]]; then
+  METHOD_TAG="single"
+  if [[ "$PCA_DIM" -ne 128 ]]; then
+    METHOD_TAG="single-pca${PCA_DIM}"
+  fi
+  BACKEND="single_stage"
+  RESULT_METHOD="single_stage_skip"
+  RUN_NAME="d256_l4_cosine_only_balanced_rollout1_maxupd1.5_seed7_vla_dit_pca${PCA_DIM}"
+  PREDICTOR="/persistent/observation_centric_predictor/${TASK_SUITE}_multitask/runs/d256_l4_cosine_only_balanced_rollout1_maxupd1.5_seed7/checkpoints/best.pt"
+  ORACLE="/persistent/oracles/${TASK_NAME}_stride1"
+  PCA="/persistent/anchored_predictor/${TASK_NAME}/compression/pca${PCA_DIM}_seed7"
+else
+  METHOD_TAG="tmt"
+  BACKEND="tmt"
+  RESULT_METHOD="tmt_skip"
+  RUN_NAME="d192_l3_seed7_suite_aux0"
+  TMT_RUN="/persistent/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}"
+  TMT_CHECKPOINT="${TMT_RUN}/model_best.pt"
+  TMT_DICTIONARY="${TMT_RUN}/dictionary_task${TASK_PADDED}.npz"
+fi
+
+SERVER_NAME="cao-sweep-${METHOD_TAG}-${SUITE_TAG}-t${TASK_ID}-g${GPU_ID}"
+ACTIVE_SERVER=""
+
+output_host() {
+  local skip="$1"
+  printf '%s/results/%s/%s/%s/skip%s' \
+    "$RESULT_HOST" "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" "$skip"
+}
+
+output_container() {
+  local skip="$1"
+  printf '/persistent/results/%s/%s/%s/skip%s' \
+    "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" "$skip"
+}
+
+complete_output() {
+  local directory="$1" skip="$2"
+  [[ -s "$directory/summary.json" && -s "$directory/episodes.jsonl" ]] || return 1
+  [[ "$(wc -l < "$directory/episodes.jsonl")" -eq 50 ]] || return 1
+  [[ -s "$directory/retrievals.jsonl" && -d "$directory/videos" ]] || return 1
+  [[ "$(find "$directory/videos" -maxdepth 1 -type f -name '*.mp4' | wc -l)" -eq 50 ]] || return 1
+  [[ ! -e "$directory/FAILED.json" ]] || return 1
+  grep -Eq "\"task_suite\"[[:space:]]*:[[:space:]]*\"${TASK_SUITE}\"" \
+    "$directory/summary.json" || return 1
+  grep -Eq "\"task_id\"[[:space:]]*:[[:space:]]*${TASK_ID}" \
+    "$directory/summary.json" || return 1
+  grep -Eq "\"trials\"[[:space:]]*:[[:space:]]*50" \
+    "$directory/summary.json" || return 1
+  grep -Eq "\"max_steps\"[[:space:]]*:[[:space:]]*${MAX_STEPS}" \
+    "$directory/summary.json" || return 1
+  grep -Eq "\"requested_skip_rate\"[[:space:]]*:[[:space:]]*${skip}" \
+    "$directory/summary.json" || return 1
+  grep -Eq '"exact_backend"[[:space:]]*:[[:space:]]*"vla_jepa_full_action_head"' \
+    "$directory/summary.json" || return 1
+  grep -Eq '"exact_flow_matching_dit"[[:space:]]*:[[:space:]]*"called"' \
+    "$directory/summary.json" || return 1
+  grep -Eq '"exact_state_conditioning"[[:space:]]*:[[:space:]]*true' \
+    "$directory/summary.json" || return 1
+  if [[ "$METHOD" == "single" ]]; then
+    grep -Eq '"anchor_stride"[[:space:]]*:[[:space:]]*1' \
+      "$directory/summary.json" || return 1
+    grep -Eq '"retrieval_key_space"[[:space:]]*:[[:space:]]*"fixed_slot_pca"' \
+      "$directory/summary.json" || return 1
+    grep -Eq '"posthoc_retrieval_projection"[[:space:]]*:[[:space:]]*true' \
+      "$directory/summary.json" || return 1
+    grep -Fq "\"compressed_keys\": \"${PCA}\"" \
+      "$directory/summary.json" || return 1
+    grep -A3 '"retrieval_latent_shape"' "$directory/summary.json" |
+      tr -d '[:space:]' |
+      grep -Fq "\"retrieval_latent_shape\":[32,${PCA_DIM}]" || return 1
+    grep -Eq "\"local_task_id\"[[:space:]]*:[[:space:]]*${TASK_ID}" \
+      "$directory/summary.json" || return 1
+  else
+    grep -Eq '"policy_type"[[:space:]]*:[[:space:]]*"tmt_skip_vla_action_head"' \
+      "$directory/summary.json" || return 1
+    grep -Fq "${TMT_CHECKPOINT}" "$directory/summary.json" || return 1
+    grep -Fq "${TMT_DICTIONARY}" "$directory/summary.json" || return 1
+  fi
+  return 0
+}
+
+worker_errors() {
+  local directory="$1"
+  rg -i 'traceback|runtimeerror|policy inference failed|connection refused' \
+    "$directory"/worker_*.log >/dev/null 2>&1
+}
+
+archive_incomplete() {
+  local directory="$1"
+  [[ -e "$directory" ]] || return 0
+  local archived="${directory}.incomplete.$(date +%Y%m%d_%H%M%S)"
+  mv "$directory" "$archived"
+  echo "[archive] $directory -> $archived"
+}
+
+stop_server() {
+  if [[ -z "$ACTIVE_SERVER" ]]; then
+    return
+  fi
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$ACTIVE_SERVER" 2>/dev/null || true)" == true ]]; then
+    docker stop "$ACTIVE_SERVER" >/dev/null || true
+  fi
+  docker rm "$ACTIVE_SERVER" >/dev/null 2>&1 || true
+  ACTIVE_SERVER=""
+}
+trap stop_server EXIT INT TERM
+
+required=(
+  "${RUNTIME_HOST}${VLA_CHECKPOINT#/persistent}"
+)
+if [[ "$METHOD" == "single" ]]; then
+  required+=(
+    "${RUNTIME_HOST}${PREDICTOR#/persistent}"
+    "${RUNTIME_HOST}${ORACLE#/persistent}/metadata.json"
+    "${RUNTIME_HOST}${PCA#/persistent}/metadata.json"
+    "${RUNTIME_HOST}${PCA#/persistent}/pca.npz"
+    "${RUNTIME_HOST}${PCA#/persistent}/keys.npy"
+  )
+else
+  required+=(
+    "${RUNTIME_HOST}${TMT_CHECKPOINT#/persistent}"
+    "${RUNTIME_HOST}${TMT_DICTIONARY#/persistent}"
+    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}/dataset_summary.json"
+  )
+fi
+for input in "${required[@]}"; do
+  [[ -s "$input" ]] || { echo "missing required input: $input" >&2; exit 1; }
+done
+if [[ "$METHOD" == "tmt_aux0" ]]; then
+  grep -Eq '"stride"[[:space:]]*:[[:space:]]*1' \
+    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}/dataset_summary.json" ||
+    { echo "TMT dataset is not stride=1" >&2; exit 1; }
+fi
+
+MISSING_SKIPS=()
+for skip in "${REQUESTED_SKIPS[@]}"; do
+  host_output="$(output_host "$skip")"
+  if complete_output "$host_output" "$skip"; then
+    echo "[reuse] ${METHOD} ${TASK_SUITE} task${TASK_ID} skip${skip}"
+  else
+    MISSING_SKIPS+=("$skip")
+  fi
+done
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM}"
+echo "missing_skips=${MISSING_SKIPS[*]:-none}"
+if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
+  exit 0
+fi
+
+if docker ps -a --format '{{.Names}}' | grep -Fxq "$SERVER_NAME"; then
+  echo "refusing existing server container: $SERVER_NAME" >&2
+  exit 1
+fi
+if timeout 1 bash -c "</dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
+  echo "refusing occupied port: $PORT" >&2
+  exit 1
+fi
+
+ACTIVE_SERVER="$SERVER_NAME"
+if [[ "$METHOD" == "single" ]]; then
+  VLA_GPU="$GPU_ID" docker compose -f "$POLICY_COMPOSE" run -d \
+    --name "$SERVER_NAME" -e "NVIDIA_VISIBLE_DEVICES=${GPU_ID}" \
+    vla-jepa "$PYTHON_BIN" \
+    -m deployment.model_server.server_single_stage_predictor \
+    --ckpt_path "$VLA_CHECKPOINT" \
+    --dictionary "$ORACLE" \
+    --predictor-checkpoint "$PREDICTOR" \
+    --retrieval-compressed-keys "$PCA" \
+    --exact-backend vla_action_head \
+    --unnorm-key franka \
+    --task-id "$TASK_ID" \
+    --theia-local-files-only \
+    --port "$PORT" --cuda 0 --use_bf16
+else
+  VLA_GPU="$GPU_ID" docker compose -f "$POLICY_COMPOSE" run -d \
+    --name "$SERVER_NAME" -e "NVIDIA_VISIBLE_DEVICES=${GPU_ID}" \
+    vla-jepa "$PYTHON_BIN" \
+    -m deployment.model_server.server_tmt_retriever \
+    --ckpt_path "$VLA_CHECKPOINT" \
+    --tmt-checkpoint "$TMT_CHECKPOINT" \
+    --dictionary "$TMT_DICTIONARY" \
+    --unnorm-key franka --use_bf16 --theia-local-files-only \
+    --cuda 0 --port "$PORT"
+fi
+
+ready=0
+for _ in $(seq 1 240); do
+  if [[ "$(docker inspect -f '{{.State.Running}}' "$SERVER_NAME" 2>/dev/null || true)" != true ]]; then
+    docker logs "$SERVER_NAME" >&2 || true
+    echo "policy server exited during startup: $SERVER_NAME" >&2
+    exit 1
+  fi
+  if timeout 1 bash -c "</dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$ready" -ne 1 ]]; then
+  docker logs "$SERVER_NAME" >&2 || true
+  echo "policy server did not open port ${PORT}" >&2
+  exit 1
+fi
+
+metadata_ready=0
+for _ in $(seq 1 30); do
+  if [[ "$METHOD" == "single" ]]; then
+    if docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$PREDICTOR" &&
+       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$PCA"; then
+      metadata_ready=1
+      break
+    fi
+  else
+    if docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$TMT_CHECKPOINT" &&
+       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$TMT_DICTIONARY"; then
+      metadata_ready=1
+      break
+    fi
+  fi
+  sleep 1
+done
+if [[ "$metadata_ready" -ne 1 ]]; then
+  docker logs "$SERVER_NAME" >&2 || true
+  echo "server metadata does not match the requested checkpoint and task data" >&2
+  exit 1
+fi
+
+for skip in "${MISSING_SKIPS[@]}"; do
+  host_output="$(output_host "$skip")"
+  container_output="$(output_container "$skip")"
+  skip_tag="${skip/./}"
+  eval_name="cao-sweep-${METHOD_TAG}-${SUITE_TAG}-t${TASK_ID}-s${skip_tag}-eval"
+  success=0
+  for attempt in 1 2; do
+    archive_incomplete "$host_output"
+    if docker ps -a --format '{{.Names}}' | grep -Fxq "$eval_name"; then
+      docker rm -f "$eval_name" >/dev/null 2>&1 || true
+    fi
+    echo "[eval] method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} skip=${skip} attempt=${attempt}"
+    if docker compose -f "$EVAL_COMPOSE" run --rm -T --name "$eval_name" libero-eval \
+      python3 examples/LIBERO/eval_single_stage_closed_loop_parallel.py \
+      --backend "$BACKEND" \
+      --output "$container_output" \
+      --host 127.0.0.1 --port "$PORT" \
+      --task-suite "$TASK_SUITE" --task-id "$TASK_ID" \
+      --start-trial 0 --trials 50 --workers "$WORKERS" \
+      --skip-rate "$skip" --seed 7 --num-steps-wait 10 --max-steps "$MAX_STEPS"; then
+      mkdir -p "$host_output"
+      docker logs "$SERVER_NAME" > "$host_output/server.log" 2>&1 || true
+      if complete_output "$host_output" "$skip" && ! worker_errors "$host_output"; then
+        success=1
+        break
+      fi
+    fi
+    echo "[retry] incomplete or failed ${METHOD} ${TASK_SUITE} task${TASK_ID} skip${skip}" >&2
+  done
+  if [[ "$success" -ne 1 ]]; then
+    echo "evaluation failed after two attempts: ${METHOD} ${TASK_SUITE} task${TASK_ID} skip${skip}" >&2
+    exit 1
+  fi
+  echo "[complete] ${METHOD} ${TASK_SUITE} task${TASK_ID} skip${skip}"
+done
+
+stop_server
+echo "task group complete: ${METHOD} ${TASK_SUITE} task${TASK_ID}"

@@ -1,0 +1,36 @@
+name: cao-vla-jepa-predictor-cache
+
+services:
+  cache-builder:
+    image: vla-jepa:ngc25.03
+    runtime: nvidia
+    network_mode: host
+    init: true
+    user: "${HOST_UID:-1017}:${HOST_GID:-1018}"
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      PYTHONPATH: /workspace/VLA-JEPA
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      HF_HUB_OFFLINE: "1"
+      HOME: /persistent/home
+      HF_HOME: /persistent/cache/huggingface
+      HF_HUB_CACHE: /persistent/cache/huggingface/hub
+      TORCH_HOME: /persistent/cache/torch
+      PIP_CACHE_DIR: /persistent/cache/pip
+      TMPDIR: /persistent/tmp
+      OMP_NUM_THREADS: "1"
+
+    volumes:
+      - ${VLA_JEPA_ROOT:-/home/cao/VLA-JEPA}:/workspace/VLA-JEPA:ro
+      - /home/cao/gr00t-libero/datasets:/datasets:ro
+      - /home/cao/vla-jepa-runtime:/persistent
+      - /home/cao/gr00t-libero/cache/huggingface/hub/models--theaiinstitute--theia-tiny-patch16-224-cddsv:/persistent/cache/huggingface/hub/models--theaiinstitute--theia-tiny-patch16-224-cddsv:ro
+      - /home/cao/gr00t-libero/cache/huggingface/hub/models--facebook--deit-tiny-patch16-224:/persistent/cache/huggingface/hub/models--facebook--deit-tiny-patch16-224:ro
+
+    working_dir: /workspace/VLA-JEPA
+    shm_size: 2gb
+    command: ["sleep", "infinity"]

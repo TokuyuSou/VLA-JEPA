@@ -1,0 +1,68 @@
+FROM ubuntu:22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG HOST_UID=1017
+ARG HOST_GID=1018
+ARG LIBERO_COMMIT=8f1084e3132a39270c3a13ebe37270a43ece2a01
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        ffmpeg \
+        git \
+        libegl1 \
+        libgl1 \
+        libgles2 \
+        libglib2.0-0 \
+        libglvnd0 \
+        libglx0 \
+        libsm6 \
+        libxext6 \
+        libxrender1 \
+        python3.10 \
+        python3-pip \
+        python3.10-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY docker/requirements-libero-eval.txt /tmp/requirements-libero-eval.txt
+
+RUN python3.10 -m pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    python3.10 -m pip install --no-cache-dir -r /tmp/requirements-libero-eval.txt && \
+    rm /tmp/requirements-libero-eval.txt
+
+RUN git clone --filter=blob:none --no-checkout \
+        https://github.com/Lifelong-Robot-Learning/LIBERO.git /opt/LIBERO && \
+    git -C /opt/LIBERO fetch --depth 1 origin "${LIBERO_COMMIT}" && \
+    git -C /opt/LIBERO checkout --detach "${LIBERO_COMMIT}" && \
+    python3.10 -m pip install --no-cache-dir --no-deps /opt/LIBERO && \
+    rm -rf /opt/LIBERO/.git
+
+# robosuite 1.4.0 imports termcolor but omits it from Requires-Dist.
+RUN python3.10 -m pip install --no-cache-dir termcolor==2.4.0
+
+# LIBERO's official setup pins torch 1.11.0. The evaluator only uses
+# torch.load for initial states, so install the CPU wheel and keep inference
+# in the separate GPU policy-server container.
+RUN python3.10 -m pip install --no-cache-dir \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+        torch==1.11.0+cpu
+
+COPY docker/libero-config.yaml /opt/libero-config/config.yaml
+
+RUN groupadd --gid "${HOST_GID}" vlaeval && \
+    useradd --uid "${HOST_UID}" --gid "${HOST_GID}" \
+        --create-home --shell /bin/bash vlaeval
+
+ENV LIBERO_CONFIG_PATH=/opt/libero-config
+ENV PYTHONPATH=/workspace/VLA-JEPA:/opt/LIBERO
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV TOKENIZERS_PARALLELISM=false
+ENV MUJOCO_GL=egl
+ENV PYOPENGL_PLATFORM=egl
+ENV MPLBACKEND=Agg
+
+USER vlaeval
+WORKDIR /workspace/VLA-JEPA
+
+CMD ["sleep", "infinity"]

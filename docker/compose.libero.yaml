@@ -1,0 +1,45 @@
+services:
+  libero-eval:
+    container_name: cao-vla-jepa-libero-eval
+    image: cao/vla-jepa-libero-eval:py310-libero-8f1084e
+
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.libero
+      args:
+        HOST_UID: ${HOST_UID:-1017}
+        HOST_GID: ${HOST_GID:-1018}
+        LIBERO_COMMIT: 8f1084e3132a39270c3a13ebe37270a43ece2a01
+
+    runtime: nvidia
+    network_mode: host
+    init: true
+    restart: "no"
+
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: graphics,utility,compute
+      MUJOCO_GL: egl
+      PYOPENGL_PLATFORM: egl
+      MUJOCO_EGL_DEVICE_ID: "0"
+      HOME: /persistent/home
+      XDG_CACHE_HOME: /persistent/cache
+      MPLCONFIGDIR: /persistent/cache/matplotlib
+      PIP_CACHE_DIR: /persistent/cache/pip
+      TMPDIR: /persistent/tmp
+      FFMPEG_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      PYTHONUNBUFFERED: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    volumes:
+      - ${VLA_JEPA_ROOT:-/home/cao/VLA-JEPA}:/workspace/VLA-JEPA:ro
+      - /home/cao/gr00t-libero/datasets:/datasets:ro
+      - /home/cao/vla-jepa-runtime/models/VLA-JEPA-release/LIBERO:/models/VLA-JEPA-release/LIBERO:ro
+      - /home/cao/vla-jepa-runtime/oracles:/oracles
+      - /home/cao/vla-jepa-libero-runtime:/persistent
+
+    working_dir: /workspace/VLA-JEPA
+    shm_size: 1gb
+
+    command: ["sleep", "infinity"]
