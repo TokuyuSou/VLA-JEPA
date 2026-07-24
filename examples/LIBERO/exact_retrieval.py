@@ -35,4 +35,3 @@ def retrieve(
     if not torch.isfinite(values).all():
         raise RuntimeError("retrieval has no cross-episode candidate")
     return indices, values
-

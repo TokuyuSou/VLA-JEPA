@@ -18,7 +18,6 @@ def atomic_write_json(path: Path, payload: dict) -> None:
     temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     temporary.replace(path)
 
-
 def setup_logging(log_path: Path | None = None, verbose: bool = False) -> logging.Logger:
     logger = logging.getLogger("latent_predictor")
     logger.handlers.clear()
@@ -70,4 +69,3 @@ def atomic_torch_save(path: Path, payload: dict) -> None:
     temporary = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
     torch.save(payload, temporary)
     temporary.replace(path)
-

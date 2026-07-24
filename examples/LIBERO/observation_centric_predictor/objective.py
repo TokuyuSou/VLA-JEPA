@@ -1,4 +1,4 @@
-"""Correction- and retrieval-aligned objective for the single-stage model."""
+"""Cosine-only objective used by the suite-wide single-stage model."""
 
 from __future__ import annotations
 
@@ -6,11 +6,6 @@ import torch
 import torch.nn.functional as F
 
 from examples.LIBERO.latent_predictor.losses import tokenwise_cosine
-from examples.LIBERO.observation_centric_predictor.action_rank import (
-    action_rank_distillation,
-)
-
-
 def correction_direction_cosine(
     prediction: torch.Tensor,
     target: torch.Tensor,
@@ -56,18 +51,10 @@ def prediction_loss(
         "action_best_distance": cosine_loss.new_zeros(()),
         "action_selected_distance": cosine_loss.new_zeros(()),
     }
-    if candidate_keys is not None and rank_weight:
-        if target_actions is None or candidate_actions is None or action_std is None:
-            raise ValueError("action-rank loss needs target/candidate actions and action_std")
-        rank_loss, rank_metrics = action_rank_distillation(
-            prediction,
-            target_actions,
-            candidate_keys,
-            candidate_actions,
-            action_std,
-            retrieval_temperature,
-            action_temperature,
-            gripper_weight,
+    if candidate_keys is not None or rank_weight:
+        raise ValueError(
+            "the suite-wide single-stage route is cosine-only; "
+            "action-rank candidates and rank_weight must be disabled"
         )
     loss = cosine_loss + rank_weight * rank_loss + change_weight * change_loss
     return loss, {

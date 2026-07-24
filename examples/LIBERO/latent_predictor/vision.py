@@ -77,4 +77,3 @@ def grid_tokens(
         pooled = F.adaptive_avg_pool2d(spatial, grid)
         output.append(pooled.reshape(b, channels, grid * grid).transpose(1, 2))
     return torch.cat(output, dim=1)
-
