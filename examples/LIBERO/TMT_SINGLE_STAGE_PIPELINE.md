@@ -139,6 +139,74 @@ The historical `anchored_predictor` directory name above is only the artifact
 location used by completed evaluations. This route does not import or execute an
 anchored-predictor implementation.
 
+### Optional: predictor-error whitening and 1-bit keys
+
+`prepare_slot_pca.py` defaults reproduce the artifact above byte for byte. Two
+opt-in flags change what it writes, and the policy server consumes either kind
+through the same `--retrieval-compressed-keys` argument.
+
+The retrieval query is a *predicted* latent, so the useful directions are the
+ones the predictor gets right rather than the ones the dictionary varies along.
+Measure the predictor's own residual covariance first — a forward pass over its
+training episodes, no training, about twenty seconds per task:
+
+```bash
+docker compose -f docker/compose.latent-predictor.yaml run --rm -T \
+  -e CUDA_VISIBLE_DEVICES=0 latent-predictor \
+  /persistent/envs/vla-jepa/bin/python \
+  -m examples.LIBERO.prepare_residual_calibration \
+  --oracle /persistent/oracles/SUITE_taskN_stride1 \
+  --features /persistent/latent_predictor/SUITE_taskN/features \
+  --checkpoint /persistent/observation_centric_predictor/SUITE_multitask/runs/RUN/checkpoints/best.pt \
+  --task-id N \
+  --output /persistent/anchored_predictor/SUITE_taskN/compression/residuals_seed7 \
+  --device cuda:0
+```
+
+Then fit the whitened basis and store one sign bit per dimension:
+
+```bash
+docker compose -f docker/compose.latent-predictor.yaml run --rm -T \
+  -e CUDA_VISIBLE_DEVICES=0 latent-predictor \
+  /persistent/envs/vla-jepa/bin/python \
+  -m examples.LIBERO.prepare_slot_pca \
+  --oracle /persistent/oracles/SUITE_taskN_stride1 \
+  --features /persistent/latent_predictor/SUITE_taskN/features \
+  --output /persistent/anchored_predictor/SUITE_taskN/compression/w128_1bit_seed7 \
+  --output-dim 128 --max-fit-samples 32768 --batch-size 256 --seed 7 --device cuda:0 \
+  --nuisance /persistent/anchored_predictor/SUITE_taskN/compression/residuals_seed7 \
+  --shrinkage 0.7 --quantization rabitq_1bit
+```
+
+`--shrinkage` is the identity weight in the residual covariance: 1.0 is exactly
+the plain PCA above and 0.7 is the validated setting. `--quantization` is
+independent of it, so either flag can be adopted on its own. The two are also
+independent of `--output-dim`; the 1-bit path additionally requires
+`slots * output-dim` to be a power of two.
+
+The calibration episodes become the fitting episodes, which the metadata records
+as `fit_episode_source`. This is deliberate: the basis solves a generalized
+eigenproblem between the anchor scatter and the residual scatter, and estimating
+those two on different episode sets measurably destroys the gain.
+
+Offline on LIBERO-10 tasks 0, 1, and 5, against predicted queries from held-out
+episodes, `--output-dim 128 --shrinkage 0.7 --quantization rabitq_1bit` costs
+514 bytes per anchor against 4096 for `--output-dim 64`, and lowers the RMSE of
+the retrieved action chunk by 0.005 to 0.008 on every task. Closed-loop success
+rate has not been measured. The 1-bit similarity is an unbiased estimate of the
+float16 one and stays on the same scale, but it carries about 0.005 of noise;
+any policy that thresholds a distance derived from `retrieval_similarity` should
+be re-checked against that.
+
+A binary artifact has no float16 key matrix, so `SlotPCAKeyStore.load` refuses it
+and the TMT `--latent-aux-weight` target still requires a float16 artifact.
+
+Check the compression code itself with:
+
+```bash
+python -m examples.LIBERO.verify_latent_compression
+```
+
 ## 2B. Prepare and train the TMT aux0 route
 
 Prepare one H=7 cache per task from the same stride-1 oracle and g7 features:
@@ -218,6 +286,18 @@ scripts/run_libero10_pca_dim_eval_3gpu.sh \
   --pca-dim 256 --skips 0.6,0.8 --workers 8
 ```
 
+For the whitened 1-bit keys, first build one key store per task, then run the
+matching queue. `--keys whitened1bit` changes only the retrieval key store, so
+the result is directly comparable to a `pca` sweep at the same skip rates:
+
+```bash
+HOST_UID="$(id -u)" HOST_GID="$(id -g)" \
+  scripts/build_libero10_whitened_1bit_keys.sh --gpu 0
+
+scripts/run_libero10_whitened_1bit_eval_3gpu.sh \
+  --output-dim 128 --skips 0.6,0.8 --workers 8
+```
+
 An evaluation is complete only when it has a matching `summary.json`, 50 episode
 records, 50 videos, retrieval records, no `FAILED.json`, and metadata confirming:
 
@@ -225,4 +305,47 @@ records, 50 videos, retrieval records, no `FAILED.json`, and metadata confirming
 - exact backend `vla_jepa_full_action_head`;
 - exact Flow-matching DiT called with state conditioning;
 - stride-1 and the requested task-local Slot-PCA for single-stage, or the
-  requested suite checkpoint and `dictionary_taskNN.npz` for TMT.
+  requested suite checkpoint and `dictionary_taskNN.npz` for TMT;
+- `retrieval_quantization` and a non-null `retrieval_nuisance_whitening` when
+  `--keys whitened1bit` was requested.
+
+### Evaluation practice
+
+These are properties of the runners rather than things to remember, but they
+determine what a comparison is worth, so they are worth stating.
+
+**A run is only comparable if exactly one thing changed.** Result directories are
+named `.../<result_method>/<suite>_task<N>/<run_name>/skip<rate>`, where
+`run_name` encodes the predictor configuration and the key store
+(`..._vla_dit_pca64`, `..._vla_dit_w1281bit`). Two runs under the same suite,
+task, and skip that differ only in the key-store part of `run_name` differ only
+in the key store; anything else means a new `run_name` is required, otherwise the
+completeness check will reuse a stale directory.
+
+**Preflight before occupying a GPU.** `--dry-run` validates every input path and
+reports which skip rates are missing without starting a container. The three-GPU
+launchers run it for all ten tasks up front, so a missing artifact stops the
+queue immediately instead of halfway through.
+
+**Preconditions the launchers enforce**, and which are worth checking by hand
+when running a group directly: both images present, at least 24 GiB free on each
+GPU, the per-GPU port free, at least 20 GiB free on `/home`, and no supervisor
+already holding the fleet lock. Each launcher uses its own port base and its own
+`evaluation_state` directory so two sweeps can run side by side.
+
+**Completed work is reused, partial work is archived.** A directory that fails
+the completeness check is moved to `<dir>.incomplete.<timestamp>` before the
+retry, so a rerun of the same command is always safe and never silently mixes
+episodes from two attempts. Each condition is attempted twice; worker logs are
+scanned for tracebacks and connection failures even when the process exits zero.
+
+**Fixed across every run in these experiments**: seed 7, 50 trials from the
+official initial states, 8 parallel workers, `--num-steps-wait 10`, 7-step action
+blocks, and the suite step limit (520 for LIBERO-10, 300/280/250 for
+goal/object/spatial). One video per episode is always saved, with a blue border
+on exact blocks and orange on local ones.
+
+**Reading the result.** 50 trials per condition puts the standard error of a
+success rate near 0.07 at 50%, so a single task's difference is rarely
+meaningful on its own; compare the mean over all ten tasks, and report per-task
+numbers so the spread is visible.
