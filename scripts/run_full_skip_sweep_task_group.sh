@@ -10,6 +10,9 @@ Usage:
     [--keys pca|whitened1bit]
     [--local-precision reference|asic_bf8_bf16] [--asic-scales PATH]
     [--asic-output-chunk N]
+    [--libero-plus-root PATH --libero-plus-python PATH]
+    [--libero-plus-config PATH]
+    [--libero-plus-category NAME]
     [--dry-run]
 
 Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
@@ -23,6 +26,11 @@ The default local precision is reference and preserves existing behavior.
 asic_bf8_bf16 replaces only local Theia, predictor/TMT, projection, and
 dictionary scoring. It defaults to the validated LIBERO-10 scale table and PCA32;
 an explicit --asic-scales path may select another compatible frozen table.
+
+--libero-plus-root activates the zero-shot protocol: the ordinary LIBERO
+checkpoint, task-local model, and dictionary are unchanged, while every selected
+LIBERO-Plus variant is evaluated once. The evaluator runs with the supplied
+LIBERO-Plus virtual-environment Python. Its default skips are 0.0,0.6,0.8.
 EOF
 }
 
@@ -33,6 +41,7 @@ GPU_ID=""
 PORT=""
 WORKERS=8
 SKIPS_CSV="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0"
+SKIPS_SET=0
 PCA_DIM=128
 PCA_DIM_SET=0
 KEYS_VARIANT=pca
@@ -40,6 +49,10 @@ LOCAL_PRECISION=reference
 ASIC_SCALES=""
 ASIC_OUTPUT_CHUNK=32
 ASIC_OUTPUT_CHUNK_SET=0
+LIBERO_PLUS_ROOT=""
+LIBERO_PLUS_PYTHON=""
+LIBERO_PLUS_CONFIG=""
+LIBERO_PLUS_CATEGORY=""
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -49,7 +62,7 @@ while [[ $# -gt 0 ]]; do
     --gpu) GPU_ID="${2:?missing value for --gpu}"; shift 2 ;;
     --port) PORT="${2:?missing value for --port}"; shift 2 ;;
     --workers) WORKERS="${2:?missing value for --workers}"; shift 2 ;;
-    --skips) SKIPS_CSV="${2:?missing value for --skips}"; shift 2 ;;
+    --skips) SKIPS_CSV="${2:?missing value for --skips}"; SKIPS_SET=1; shift 2 ;;
     --pca-dim) PCA_DIM="${2:?missing value for --pca-dim}"; PCA_DIM_SET=1; shift 2 ;;
     --keys) KEYS_VARIANT="${2:?missing value for --keys}"; shift 2 ;;
     --local-precision) LOCAL_PRECISION="${2:?missing value for --local-precision}"; shift 2 ;;
@@ -59,11 +72,30 @@ while [[ $# -gt 0 ]]; do
       ASIC_OUTPUT_CHUNK_SET=1
       shift 2
       ;;
+    --libero-plus-root) LIBERO_PLUS_ROOT="${2:?missing value for --libero-plus-root}"; shift 2 ;;
+    --libero-plus-python) LIBERO_PLUS_PYTHON="${2:?missing value for --libero-plus-python}"; shift 2 ;;
+    --libero-plus-config) LIBERO_PLUS_CONFIG="${2:?missing value for --libero-plus-config}"; shift 2 ;;
+    --libero-plus-category) LIBERO_PLUS_CATEGORY="${2:?missing value for --libero-plus-category}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+PLUS_MODE=0
+if [[ -n "$LIBERO_PLUS_ROOT" || -n "$LIBERO_PLUS_PYTHON" ||
+      -n "$LIBERO_PLUS_CONFIG" ||
+      -n "$LIBERO_PLUS_CATEGORY" ]]; then
+  PLUS_MODE=1
+  if [[ -z "$LIBERO_PLUS_ROOT" || -z "$LIBERO_PLUS_PYTHON" ||
+        -z "$LIBERO_PLUS_CONFIG" ]]; then
+    echo "LIBERO-Plus mode requires --libero-plus-root, --libero-plus-python, and --libero-plus-config" >&2
+    exit 2
+  fi
+  if [[ "$SKIPS_SET" -eq 0 ]]; then
+    SKIPS_CSV="0.0,0.6,0.8"
+  fi
+fi
 
 case "$METHOD" in
   single|tmt_aux0) ;;
@@ -77,6 +109,10 @@ case "$LOCAL_PRECISION" in
   reference|asic_bf8_bf16) ;;
   *) echo "--local-precision must be reference or asic_bf8_bf16" >&2; exit 2 ;;
 esac
+if [[ "$PLUS_MODE" -eq 1 && "$LOCAL_PRECISION" != "reference" ]]; then
+  echo "the initial LIBERO-Plus zero-shot protocol requires reference precision" >&2
+  exit 2
+fi
 if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   if [[ "$PCA_DIM_SET" -eq 0 && "$METHOD" == "single" ]]; then
     PCA_DIM=32
@@ -166,6 +202,44 @@ VLA_CHECKPOINT="/persistent/models/VLA-JEPA-release/LIBERO/checkpoints/VLA-JEPA-
 TASK_NAME="${TASK_SUITE}_task${TASK_ID}"
 SUITE_TAG="${TASK_SUITE#libero_}"
 TASK_PADDED="$(printf '%02d' "$TASK_ID")"
+EXPECTED_TRIALS=50
+LIBERO_PLUS_MANIFEST=""
+LIBERO_PLUS_CATEGORY_ARGS=()
+if [[ "$PLUS_MODE" -eq 1 ]]; then
+  LIBERO_PLUS_ROOT="$(cd "$LIBERO_PLUS_ROOT" && pwd)"
+  LIBERO_PLUS_CONFIG="$(cd "$LIBERO_PLUS_CONFIG" && pwd)"
+  [[ -s "${LIBERO_PLUS_CONFIG}/config.yaml" ]] ||
+    { echo "missing LIBERO-Plus config: ${LIBERO_PLUS_CONFIG}/config.yaml" >&2; exit 1; }
+  if [[ ! -x "$LIBERO_PLUS_PYTHON" ]]; then
+    echo "LIBERO-Plus Python is not executable: $LIBERO_PLUS_PYTHON" >&2
+    exit 1
+  fi
+  LIBERO_PLUS_PYTHON="$("$LIBERO_PLUS_PYTHON" -c 'import sys; print(sys.executable)')"
+  LIBERO_PLUS_MANIFEST="${LIBERO_PLUS_ROOT}/libero/libero/benchmark/task_classification.json"
+  [[ -s "$LIBERO_PLUS_MANIFEST" ]] ||
+    { echo "missing LIBERO-Plus manifest: $LIBERO_PLUS_MANIFEST" >&2; exit 1; }
+  count_args=(
+    -m examples.LIBERO.libero_plus_manifest
+    --manifest "$LIBERO_PLUS_MANIFEST"
+    --suite "$TASK_SUITE"
+    --task-id "$TASK_ID"
+  )
+  if [[ -n "$LIBERO_PLUS_CATEGORY" && "$LIBERO_PLUS_CATEGORY" != "all" ]]; then
+    count_args+=(--category "$LIBERO_PLUS_CATEGORY")
+    LIBERO_PLUS_CATEGORY_ARGS=(
+      --libero-plus-category "$LIBERO_PLUS_CATEGORY"
+    )
+  fi
+  EXPECTED_TRIALS="$(
+    cd "$REPO_ROOT"
+    PYTHONDONTWRITEBYTECODE=1 \
+      "$LIBERO_PLUS_PYTHON" "${count_args[@]}"
+  )"
+  if [[ ! "$EXPECTED_TRIALS" =~ ^[0-9]+$ ]] || (( EXPECTED_TRIALS < 1 )); then
+    echo "invalid LIBERO-Plus target count: $EXPECTED_TRIALS" >&2
+    exit 1
+  fi
+fi
 
 if [[ "$METHOD" == "single" ]]; then
   METHOD_TAG="single"
@@ -199,12 +273,22 @@ if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   METHOD_TAG="${METHOD_TAG}-asic"
   RUN_NAME="${RUN_NAME}_asic_bf8_bf16"
 fi
+PLUS_CATEGORY_TAG="all_categories"
+if [[ -n "$LIBERO_PLUS_CATEGORY" && "$LIBERO_PLUS_CATEGORY" != "all" ]]; then
+  PLUS_CATEGORY_TAG="$(tr '[:upper:] ' '[:lower:]_' <<< "$LIBERO_PLUS_CATEGORY")"
+fi
 
 SERVER_NAME="cao-sweep-${METHOD_TAG}-${SUITE_TAG}-t${TASK_ID}-g${GPU_ID}"
 ACTIVE_SERVER=""
 
 output_host() {
   local skip="$1"
+  if [[ "$PLUS_MODE" -eq 1 ]]; then
+    printf '%s/results/libero_plus_zero_shot/%s/%s/%s/%s/skip%s' \
+      "$RESULT_HOST" "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" \
+      "$PLUS_CATEGORY_TAG" "$skip"
+    return
+  fi
   printf '%s/results/%s/%s/%s/skip%s' \
     "$RESULT_HOST" "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" "$skip"
 }
@@ -218,15 +302,15 @@ output_container() {
 complete_output() {
   local directory="$1" skip="$2"
   [[ -s "$directory/summary.json" && -s "$directory/episodes.jsonl" ]] || return 1
-  [[ "$(wc -l < "$directory/episodes.jsonl")" -eq 50 ]] || return 1
+  [[ "$(wc -l < "$directory/episodes.jsonl")" -eq "$EXPECTED_TRIALS" ]] || return 1
   [[ -s "$directory/retrievals.jsonl" && -d "$directory/videos" ]] || return 1
-  [[ "$(find "$directory/videos" -maxdepth 1 -type f -name '*.mp4' | wc -l)" -eq 50 ]] || return 1
+  [[ "$(find "$directory/videos" -maxdepth 1 -type f -name '*.mp4' | wc -l)" -eq "$EXPECTED_TRIALS" ]] || return 1
   [[ ! -e "$directory/FAILED.json" ]] || return 1
   grep -Eq "\"task_suite\"[[:space:]]*:[[:space:]]*\"${TASK_SUITE}\"" \
     "$directory/summary.json" || return 1
   grep -Eq "\"task_id\"[[:space:]]*:[[:space:]]*${TASK_ID}" \
     "$directory/summary.json" || return 1
-  grep -Eq "\"trials\"[[:space:]]*:[[:space:]]*50" \
+  grep -Eq "\"trials\"[[:space:]]*:[[:space:]]*${EXPECTED_TRIALS}" \
     "$directory/summary.json" || return 1
   grep -Eq "\"max_steps\"[[:space:]]*:[[:space:]]*${MAX_STEPS}" \
     "$directory/summary.json" || return 1
@@ -238,6 +322,14 @@ complete_output() {
     "$directory/summary.json" || return 1
   grep -Eq '"exact_state_conditioning"[[:space:]]*:[[:space:]]*true' \
     "$directory/summary.json" || return 1
+  if [[ "$PLUS_MODE" -eq 1 ]]; then
+    grep -Eq '"protocol"[[:space:]]*:[[:space:]]*"zero_shot_standard_libero_training_only"' \
+      "$directory/summary.json" || return 1
+    grep -Fq "\"manifest\": \"${LIBERO_PLUS_MANIFEST}\"" \
+      "$directory/summary.json" || return 1
+    grep -Eq "\"selection_count\"[[:space:]]*:[[:space:]]*${EXPECTED_TRIALS}" \
+      "$directory/summary.json" || return 1
+  fi
   if [[ "$METHOD" == "single" ]]; then
     grep -Eq '"anchor_stride"[[:space:]]*:[[:space:]]*1' \
       "$directory/summary.json" || return 1
@@ -352,6 +444,23 @@ if [[ "$METHOD" == "tmt_aux0" ]]; then
     "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${MODEL_RUN_NAME}/dataset_summary.json" ||
     { echo "TMT dataset is not stride=1" >&2; exit 1; }
 fi
+if [[ "$PLUS_MODE" -eq 1 ]]; then
+  (
+    cd "$REPO_ROOT"
+    HOME="${RESULT_HOST}/home" \
+    XDG_CACHE_HOME="${RESULT_HOST}/cache" \
+    MPLCONFIGDIR="${RESULT_HOST}/cache/matplotlib" \
+    TMPDIR="${RESULT_HOST}/tmp" \
+    LIBERO_CONFIG_PATH="$LIBERO_PLUS_CONFIG" \
+    PYTHONPATH="${LIBERO_PLUS_ROOT}:${REPO_ROOT}:${PYTHONPATH:-}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1 \
+      "$LIBERO_PLUS_PYTHON" \
+      examples/LIBERO/verify_libero_plus_setup.py \
+      --manifest "$LIBERO_PLUS_MANIFEST" >/dev/null
+  ) ||
+    { echo "LIBERO-Plus virtual environment preflight failed" >&2; exit 1; }
+fi
 
 MISSING_SKIPS=()
 for skip in "${REQUESTED_SKIPS[@]}"; do
@@ -362,7 +471,7 @@ for skip in "${REQUESTED_SKIPS[@]}"; do
     MISSING_SKIPS+=("$skip")
   fi
 done
-echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK}"
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK} libero_plus=${PLUS_MODE} category=${LIBERO_PLUS_CATEGORY:-all} trials=${EXPECTED_TRIALS}"
 echo "missing_skips=${MISSING_SKIPS[*]:-none}"
 if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
   exit 0
@@ -474,15 +583,46 @@ for skip in "${MISSING_SKIPS[@]}"; do
       docker rm -f "$eval_name" >/dev/null 2>&1 || true
     fi
     echo "[eval] method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} skip=${skip} attempt=${attempt}"
-    if docker compose -f "$EVAL_COMPOSE" run --rm -T --name "$eval_name" libero-eval \
-      python3 examples/LIBERO/eval_single_stage_closed_loop_parallel.py \
-      --backend "$BACKEND" \
-      --output "$container_output" \
-      --host 127.0.0.1 --port "$PORT" \
-      --task-suite "$TASK_SUITE" --task-id "$TASK_ID" \
-      --start-trial 0 --trials 50 --workers "$WORKERS" \
-      --expected-local-precision "$LOCAL_PRECISION" \
-      --skip-rate "$skip" --seed 7 --num-steps-wait 10 --max-steps "$MAX_STEPS"; then
+    eval_args=(
+      examples/LIBERO/eval_single_stage_closed_loop_parallel.py
+      --backend "$BACKEND"
+      --host 127.0.0.1 --port "$PORT"
+      --task-suite "$TASK_SUITE" --task-id "$TASK_ID"
+      --start-trial 0 --trials "$EXPECTED_TRIALS" --workers "$WORKERS"
+      --expected-local-precision "$LOCAL_PRECISION"
+      --skip-rate "$skip" --seed 7 --num-steps-wait 10 --max-steps "$MAX_STEPS"
+    )
+    if [[ "$PLUS_MODE" -eq 1 ]]; then
+      eval_args+=(
+        --output "$host_output"
+        --libero-plus-manifest "$LIBERO_PLUS_MANIFEST"
+        "${LIBERO_PLUS_CATEGORY_ARGS[@]}"
+      )
+      eval_status=0
+      (
+        cd "$REPO_ROOT"
+        HOME="${RESULT_HOST}/home" \
+        XDG_CACHE_HOME="${RESULT_HOST}/cache" \
+        MPLCONFIGDIR="${RESULT_HOST}/cache/matplotlib" \
+        TMPDIR="${RESULT_HOST}/tmp" \
+        MUJOCO_GL=egl \
+        PYOPENGL_PLATFORM=egl \
+        MUJOCO_EGL_DEVICE_ID="$GPU_ID" \
+        FFMPEG_THREADS=1 \
+        OMP_NUM_THREADS=1 \
+        LIBERO_CONFIG_PATH="$LIBERO_PLUS_CONFIG" \
+        PYTHONPATH="${LIBERO_PLUS_ROOT}:${REPO_ROOT}:${PYTHONPATH:-}" \
+        PYTHONDONTWRITEBYTECODE=1 \
+        PYTHONNOUSERSITE=1 \
+          "$LIBERO_PLUS_PYTHON" "${eval_args[@]}"
+      ) || eval_status=$?
+    else
+      eval_args+=(--output "$container_output")
+      eval_status=0
+      docker compose -f "$EVAL_COMPOSE" run --rm -T --name "$eval_name" \
+        libero-eval python3 "${eval_args[@]}" || eval_status=$?
+    fi
+    if [[ "$eval_status" -eq 0 ]]; then
       mkdir -p "$host_output"
       docker logs "$SERVER_NAME" > "$host_output/server.log" 2>&1 || true
       if complete_output "$host_output" "$skip" && ! worker_errors "$host_output"; then

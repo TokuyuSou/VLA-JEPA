@@ -21,6 +21,9 @@ from examples.LIBERO.asic_precision.modeling import (
     theia_grid_tokens,
     tmt_embedding,
 )
+from examples.LIBERO.evaluation_targets import (
+    validate_cache_routing_instructions,
+)
 from examples.LIBERO.latent_predictor.vision import FrozenTheia, grid_tokens
 from examples.LIBERO.tmt_retriever.config import ModelConfig
 from examples.LIBERO.tmt_retriever.model import TMTEncoder
@@ -399,9 +402,19 @@ class TMTVLAJEPAService:
             )
         return result
 
-    def predict_action(self, batch_images, instructions, inference_mode="exact", **kwargs) -> dict:
-        if any(instruction != self.instruction for instruction in instructions):
-            raise ValueError(f"dictionary expects {self.instruction!r}")
+    def predict_action(
+        self,
+        batch_images,
+        instructions,
+        inference_mode="exact",
+        canonical_instructions=None,
+        **kwargs,
+    ) -> dict:
+        validate_cache_routing_instructions(
+            expected=self.instruction,
+            instructions=instructions,
+            canonical_instructions=canonical_instructions,
+        )
         if inference_mode == "exact":
             return self._exact(batch_images, instructions, **kwargs)
         if inference_mode == "local":

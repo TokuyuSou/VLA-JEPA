@@ -23,6 +23,9 @@ from examples.LIBERO.asic_precision.modeling import (
     single_stage_prediction,
     theia_grid_tokens,
 )
+from examples.LIBERO.evaluation_targets import (
+    validate_cache_routing_instructions,
+)
 from examples.LIBERO.latent_compression import SlotPCAKeyStore
 from examples.LIBERO.latent_predictor.data import state_delta
 from examples.LIBERO.latent_predictor.vision import FrozenTheia, grid_tokens
@@ -369,10 +372,20 @@ class SingleStageSkipPolicy:
         result["inference_mode"] = "local"
         return result
 
-    def predict_action(self, batch_images, instructions, inference_mode="exact", **kwargs) -> dict:
+    def predict_action(
+        self,
+        batch_images,
+        instructions,
+        inference_mode="exact",
+        canonical_instructions=None,
+        **kwargs,
+    ) -> dict:
         expected = self.exact.dictionary.metadata["instruction"]
-        if any(instruction != expected for instruction in instructions):
-            raise ValueError(f"dictionary expects instruction {expected!r}")
+        validate_cache_routing_instructions(
+            expected=expected,
+            instructions=instructions,
+            canonical_instructions=canonical_instructions,
+        )
         if inference_mode == "exact":
             if self.exact_backend == "vla_action_head":
                 return self._exact_action_head(batch_images, instructions, **kwargs)

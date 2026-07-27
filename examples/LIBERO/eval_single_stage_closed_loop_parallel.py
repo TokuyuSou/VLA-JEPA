@@ -10,6 +10,24 @@ import sys
 from pathlib import Path
 
 from examples.LIBERO.eval_libero_parallel import read_jsonl, split_range, write_json
+from examples.LIBERO.libero_plus_manifest import (
+    load_libero_plus_manifest,
+    select_libero_plus_variants,
+)
+
+
+def _success_breakdown(episodes: list[dict], field: str) -> dict:
+    result = {}
+    for value in sorted({item[field] for item in episodes}, key=str):
+        selected = [item for item in episodes if item[field] == value]
+        successes = sum(item["success"] for item in selected)
+        label = "unknown" if value is None else str(value)
+        result[label] = {
+            "episodes": len(selected),
+            "successes": successes,
+            "success_rate": successes / len(selected),
+        }
+    return result
 
 
 def main() -> int:
@@ -20,7 +38,12 @@ def main() -> int:
     parser.add_argument("--task-suite", default="libero_10")
     parser.add_argument("--task-id", type=int, default=0)
     parser.add_argument("--start-trial", type=int, default=0)
-    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=None,
+        help="default: 50 for LIBERO, all selected variants for LIBERO-Plus",
+    )
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--skip-rate", type=float, required=True)
     parser.add_argument("--seed", type=int, default=7)
@@ -38,9 +61,30 @@ def main() -> int:
         default=None,
         help="fail before rollout if server metadata reports a different local path",
     )
+    parser.add_argument("--libero-plus-manifest", type=Path, default=None)
+    parser.add_argument("--libero-plus-category", default=None)
     args = parser.parse_args()
 
-    if args.trials <= 0:
+    if args.libero_plus_manifest is None:
+        if args.libero_plus_category is not None:
+            raise ValueError(
+                "--libero-plus-category requires --libero-plus-manifest"
+            )
+        trials = 50 if args.trials is None else args.trials
+    else:
+        variants = select_libero_plus_variants(
+            load_libero_plus_manifest(args.libero_plus_manifest),
+            args.task_suite,
+            args.task_id,
+            args.libero_plus_category,
+        )
+        available = len(variants) - args.start_trial
+        trials = available if args.trials is None else args.trials
+        if trials > available:
+            raise ValueError(
+                f"requested {trials} variants but only {available} remain"
+            )
+    if trials <= 0:
         raise ValueError("trials must be positive")
     if not 1 <= args.workers <= 8:
         raise ValueError("workers must be in [1, 8]; use 2 on a shared server")
@@ -56,7 +100,7 @@ def main() -> int:
     videos.mkdir()
     shards_root.mkdir()
 
-    shards = split_range(args.start_trial, args.trials, args.workers)
+    shards = split_range(args.start_trial, trials, args.workers)
     evaluator_name = {
         "single_stage": "eval_single_stage_closed_loop.py",
         "tmt": "eval_tmt_closed_loop.py",
@@ -100,6 +144,16 @@ def main() -> int:
                     "--expected-local-precision",
                     args.expected_local_precision,
                 ]
+            if args.libero_plus_manifest is not None:
+                command += [
+                    "--libero-plus-manifest",
+                    str(args.libero_plus_manifest),
+                ]
+                if args.libero_plus_category is not None:
+                    command += [
+                        "--libero-plus-category",
+                        args.libero_plus_category,
+                    ]
             processes.append(
                 subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True)
             )
@@ -134,11 +188,11 @@ def main() -> int:
             source.replace(destination)
 
     episodes.sort(key=lambda item: item["trial"])
-    expected = list(range(args.start_trial, args.start_trial + args.trials))
+    expected = list(range(args.start_trial, args.start_trial + trials))
     actual = [item["trial"] for item in episodes]
     if actual != expected:
         raise RuntimeError(f"merged trial indices differ: expected {expected}, got {actual}")
-    if len(list(videos.glob("*.mp4"))) != args.trials:
+    if len(list(videos.glob("*.mp4"))) != trials:
         raise RuntimeError("video count does not match trial count")
     retrievals.sort(key=lambda item: (item["trial"], item["query_step"]))
 
@@ -177,6 +231,19 @@ def main() -> int:
             },
         }
     )
+    if args.libero_plus_manifest is not None:
+        summary["libero_plus"].update(
+            {
+                "selection_start": args.start_trial,
+                "selection_count": len(episodes),
+                "results_by_category": _success_breakdown(
+                    episodes, "libero_plus_category"
+                ),
+                "results_by_difficulty": _success_breakdown(
+                    episodes, "libero_plus_difficulty_level"
+                ),
+            }
+        )
     write_json(output / "summary.json", summary)
     with (output / "episodes.jsonl").open("w", encoding="utf-8") as stream:
         for item in episodes:

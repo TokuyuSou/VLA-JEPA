@@ -299,6 +299,12 @@ Use `--dry-run` first to validate artifacts and list incomplete conditions
 without starting a container. The full four-suite, two-method, skip
 `0.1,...,1.0` dynamic three-GPU queue is:
 
+LIBERO-Plus uses the same ordinary-LIBERO training artifacts through a separate
+zero-shot evaluation route. See
+[`../LIBERO-Plus/CACHE_RETRIEVAL_ZERO_SHOT.md`](../LIBERO-Plus/CACHE_RETRIEVAL_ZERO_SHOT.md)
+for the manifest contract, setup verification, runner arguments, and aggregate
+reporting.
+
 ```bash
 scripts/run_full_skip_sweep_3gpu.sh
 ```

@@ -19,10 +19,10 @@ from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
 from deployment.model_server.tools.websocket_policy_client import WebsocketClientPolicy
+from examples.LIBERO.evaluation_targets import resolve_evaluation_targets
 from examples.LIBERO.observation_centric_predictor.closed_loop import (
     PrechargedStepWeightedSkipPolicy,
 )
-
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 DUMMY_ACTION = [0.0] * 6 + [-1.0]
@@ -117,10 +117,15 @@ def evaluate(args: argparse.Namespace) -> None:
     (output / "videos").mkdir()
 
     suite = benchmark.get_benchmark_dict()[args.task_suite]()
-    task = suite.get_task(args.task_id)
-    initial_states = suite.get_task_init_states(args.task_id)
-    if args.start_trial + args.trials > len(initial_states):
-        raise ValueError("requested trial range exceeds official initial states")
+    target_set = resolve_evaluation_targets(
+        suite=suite,
+        task_suite=args.task_suite,
+        canonical_task_id=args.task_id,
+        start_trial=args.start_trial,
+        trials=args.trials,
+        libero_plus_manifest=args.libero_plus_manifest,
+        libero_plus_category=args.libero_plus_category,
+    )
     client = WebsocketClientPolicy(args.host, args.port)
     metadata = client.get_server_metadata()
     if metadata.get("policy_type") != "tmt_skip_vla_action_head":
@@ -136,8 +141,10 @@ def evaluate(args: argparse.Namespace) -> None:
         )
     if metadata.get("exact_flow_matching_dit") != "called":
         raise ValueError("exact backend does not declare full VLA-JEPA inference")
-    if metadata.get("instruction") != task.language:
-        raise ValueError("task instruction and TMT dictionary differ")
+    if metadata.get("instruction") != target_set.canonical_instruction:
+        raise ValueError(
+            "canonical task instruction and TMT dictionary differ"
+        )
     if int(metadata.get("action_horizon", -1)) != HORIZON:
         raise ValueError("server horizon is not seven")
     # latent_input="initial" checkpoints condition local queries on the episode-
@@ -147,10 +154,12 @@ def evaluate(args: argparse.Namespace) -> None:
     max_steps = args.max_steps or _max_steps(args.task_suite)
     episodes, retrievals = [], []
     total_latency = {"exact": 0.0, "local": 0.0}
-    for trial in range(args.start_trial, args.start_trial + args.trials):
+    for target in target_set.targets:
+        trial = target.trial
+        task = target.task
         environment = _environment(task, args.seed)
         environment.reset()
-        observation = environment.set_init_state(initial_states[trial])
+        observation = environment.set_init_state(target.initial_state)
         for _ in range(args.num_steps_wait):
             observation, _, _, _ = environment.step(DUMMY_ACTION)
 
@@ -168,7 +177,7 @@ def evaluate(args: argparse.Namespace) -> None:
         initial_tokens = None
         success = False
         retrieval_start = len(retrievals)
-        video_path = output / "videos" / f"task{args.task_id:02d}_trial{trial:03d}.mp4"
+        video_path = output / "videos" / f"{target.video_stem}.mp4"
         writer = imageio.get_writer(
             video_path,
             fps=10,
@@ -187,9 +196,13 @@ def evaluate(args: argparse.Namespace) -> None:
                     mode = "local" if use_local else "exact"
                     payload = {
                         "batch_images": [[primary, wrist]],
-                        "instructions": [task.language],
+                        "instructions": [target.instruction],
                         "inference_mode": mode,
                     }
+                    if target.libero_plus is not None:
+                        payload["canonical_instructions"] = [
+                            target.canonical_instruction
+                        ]
                     if use_local:
                         previous_primary, previous_wrist = frames[0]
                         payload.update(
@@ -246,6 +259,7 @@ def evaluate(args: argparse.Namespace) -> None:
                         "source": mode,
                         "latency_seconds": latency,
                     }
+                    record.update(target.record_fields())
                     if mode == "local":
                         record.update(
                             {
@@ -275,24 +289,25 @@ def evaluate(args: argparse.Namespace) -> None:
             writer.close()
             environment.close()
         total_steps = steps["exact"] + steps["local"]
-        episodes.append(
-            {
-                "task_id": args.task_id,
-                "instruction": task.language,
-                "trial": trial,
-                "initial_state_index": trial,
-                "success": success,
-                "steps": total_steps,
-                "exact_queries": queries["exact"],
-                "local_queries": queries["local"],
-                "local_decision_rate": queries["local"] / max(sum(queries.values()), 1),
-                "exact_steps": steps["exact"],
-                "local_steps": steps["local"],
-                "local_step_rate": steps["local"] / max(total_steps, 1),
-                "video": str(video_path.relative_to(output)),
-                "retrieval_records": len(retrievals) - retrieval_start,
-            }
-        )
+        episode = {
+            "task_id": args.task_id,
+            "instruction": target.instruction,
+            "trial": trial,
+            "initial_state_index": target.initial_state_index,
+            "success": success,
+            "steps": total_steps,
+            "exact_queries": queries["exact"],
+            "local_queries": queries["local"],
+            "local_decision_rate": queries["local"]
+            / max(sum(queries.values()), 1),
+            "exact_steps": steps["exact"],
+            "local_steps": steps["local"],
+            "local_step_rate": steps["local"] / max(total_steps, 1),
+            "video": str(video_path.relative_to(output)),
+            "retrieval_records": len(retrievals) - retrieval_start,
+        }
+        episode.update(target.record_fields())
+        episodes.append(episode)
         logging.info("episode=%s", episodes[-1])
 
     usage = {
@@ -319,7 +334,7 @@ def evaluate(args: argparse.Namespace) -> None:
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "task_suite": args.task_suite,
         "task_id": args.task_id,
-        "instruction": task.language,
+        "instruction": target_set.canonical_instruction,
         "seed": args.seed,
         "trials": len(episodes),
         "successes": successes,
@@ -336,6 +351,8 @@ def evaluate(args: argparse.Namespace) -> None:
         "server": {"host": args.host, "port": args.port, "metadata": metadata},
         "videos": "always_saved; blue border=full VLA-JEPA, orange border=TMT",
     }
+    if target_set.libero_plus is not None:
+        summary["libero_plus"] = target_set.libero_plus
     _write_jsonl(output / "episodes.jsonl", episodes)
     _write_jsonl(output / "retrievals.jsonl", retrievals)
     _atomic_json(output / "summary.json", summary)
@@ -349,7 +366,12 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=10094)
     parser.add_argument("--task-suite", default="libero_10")
     parser.add_argument("--task-id", type=int, default=0)
-    parser.add_argument("--trials", type=int, default=50)
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=None,
+        help="default: 50 for LIBERO, all selected variants for LIBERO-Plus",
+    )
     parser.add_argument("--start-trial", type=int, default=0)
     parser.add_argument("--skip-rate", type=float, required=True)
     parser.add_argument("--seed", type=int, default=7)
@@ -359,6 +381,17 @@ def build_argparser() -> argparse.ArgumentParser:
         "--expected-local-precision",
         choices=("reference", "asic_bf8_bf16"),
         default=None,
+    )
+    parser.add_argument(
+        "--libero-plus-manifest",
+        type=Path,
+        default=None,
+        help="task_classification.json; activates zero-shot LIBERO-Plus mode",
+    )
+    parser.add_argument(
+        "--libero-plus-category",
+        default=None,
+        help="optional exact category name; default evaluates all seven",
     )
     parser.add_argument("--output", type=Path, required=True)
     return parser
