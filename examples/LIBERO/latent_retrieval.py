@@ -8,7 +8,11 @@ import numpy as np
 import torch
 
 from examples.LIBERO.embodied_oracle import OracleDictionary, tokenwise_cosine_keys
-from examples.LIBERO.latent_compression import SlotPCAKeyStore
+from examples.LIBERO.latent_compression import (
+    BinarySlotKeyStore,
+    SlotPCAKeyStore,
+    load_key_store,
+)
 
 
 class LatentRetrievalIndex:
@@ -23,7 +27,7 @@ class LatentRetrievalIndex:
         self,
         dictionary: str | Path | OracleDictionary,
         device: torch.device,
-        compressed_keys: str | Path | SlotPCAKeyStore | None = None,
+        compressed_keys: str | Path | SlotPCAKeyStore | BinarySlotKeyStore | None = None,
         load_batch_size: int = 1024,
     ) -> None:
         self.dictionary = (
@@ -35,8 +39,8 @@ class LatentRetrievalIndex:
         self.device = device
         self.key_store = (
             compressed_keys
-            if isinstance(compressed_keys, SlotPCAKeyStore)
-            else SlotPCAKeyStore.load(compressed_keys)
+            if isinstance(compressed_keys, (SlotPCAKeyStore, BinarySlotKeyStore))
+            else load_key_store(compressed_keys)
             if compressed_keys is not None
             else None
         )
@@ -46,17 +50,20 @@ class LatentRetrievalIndex:
 
         if load_batch_size <= 0:
             raise ValueError("load_batch_size must be positive")
-        stored_keys = self.key_store.keys if self.key_store is not None else self.dictionary.keys
-        flat_dim = int(np.prod(stored_keys.shape[1:]))
-        self.keys = torch.empty(
-            (len(stored_keys), flat_dim), dtype=torch.float32, device=device
-        )
-        for start in range(0, len(stored_keys), load_batch_size):
-            stop = min(start + load_batch_size, len(stored_keys))
-            host_keys = np.array(
-                stored_keys[start:stop], dtype=np.float32, copy=True
-            ).reshape(stop - start, flat_dim)
-            self.keys[start:stop].copy_(torch.from_numpy(host_keys).to(device))
+        if self.key_store is not None:
+            self.keys = self.key_store.build_database(device, load_batch_size)
+        else:
+            stored_keys = self.dictionary.keys
+            flat_dim = int(np.prod(stored_keys.shape[1:]))
+            self.keys = torch.empty(
+                (len(stored_keys), flat_dim), dtype=torch.float32, device=device
+            )
+            for start in range(0, len(stored_keys), load_batch_size):
+                stop = min(start + load_batch_size, len(stored_keys))
+                host_keys = np.array(
+                    stored_keys[start:stop], dtype=np.float32, copy=True
+                ).reshape(stop - start, flat_dim)
+                self.keys[start:stop].copy_(torch.from_numpy(host_keys).to(device))
 
     @property
     def source_latent_shape(self) -> tuple[int, int]:
@@ -71,6 +78,10 @@ class LatentRetrievalIndex:
     @property
     def retrieval_key_space(self) -> str:
         return "fixed_slot_pca" if self.key_store is not None else "full_vla_tokens"
+
+    @property
+    def retrieval_quantization(self) -> str:
+        return self.key_store.quantization if self.key_store is not None else "float16"
 
     def token_space(self, latent_shape: tuple[int, int]) -> str:
         """Identify a model's token space and reject incompatible checkpoints."""
@@ -116,7 +127,9 @@ class LatentRetrievalIndex:
         query = tokenwise_cosine_keys(retrieval_tokens).astype(np.float32)
         query_tensor = torch.from_numpy(query.reshape(len(query), -1)).to(self.device)
         with torch.inference_mode():
-            similarity, row = (query_tensor @ self.keys.T).max(dim=1)
+            if self.key_store is not None:
+                query_tensor = self.key_store.encode_query(query_tensor)
+            similarity, row = (query_tensor.to(self.keys.dtype) @ self.keys.T).max(dim=1)
         return similarity.float().cpu().numpy(), row.cpu().numpy().astype(np.int64)
 
     def response(self, model_tokens: np.ndarray) -> dict:
@@ -139,6 +152,12 @@ class LatentRetrievalIndex:
             "source_latent_shape": list(self.source_latent_shape),
             "retrieval_latent_shape": list(self.retrieval_latent_shape),
             "retrieval_key_space": self.retrieval_key_space,
+            "retrieval_quantization": self.retrieval_quantization,
+            "retrieval_nuisance_whitening": (
+                self.key_store.metadata.get("nuisance_whitening")
+                if self.key_store is not None
+                else None
+            ),
             "compressed_keys": (
                 str(self.key_store.root) if self.key_store is not None else None
             ),
