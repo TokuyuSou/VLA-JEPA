@@ -6,12 +6,15 @@ usage() {
 Usage:
   scripts/run_full_skip_sweep_task_group.sh
     --method single|tmt_aux0 --task-suite NAME --task-id N --gpu N
-    [--port N] [--workers N] [--skips CSV] [--pca-dim N] [--dry-run]
+    [--port N] [--workers N] [--skips CSV] [--pca-dim N]
+    [--keys pca|whitened1bit] [--dry-run]
 
 Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
 outputs are reused. Incomplete outputs created by an earlier attempt are archived
 before retrying. --pca-dim changes only the post-hoc Slot-PCA retrieval width for
-the single-stage method; its default remains 128.
+the single-stage method; its default remains 128. --keys whitened1bit swaps that
+artifact for the predictor-error-whitened 1-bit key store of the same width, which
+changes nothing else about the run.
 EOF
 }
 
@@ -23,6 +26,7 @@ PORT=""
 WORKERS=8
 SKIPS_CSV="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0"
 PCA_DIM=128
+KEYS_VARIANT=pca
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -34,6 +38,7 @@ while [[ $# -gt 0 ]]; do
     --workers) WORKERS="${2:?missing value for --workers}"; shift 2 ;;
     --skips) SKIPS_CSV="${2:?missing value for --skips}"; shift 2 ;;
     --pca-dim) PCA_DIM="${2:?missing value for --pca-dim}"; shift 2 ;;
+    --keys) KEYS_VARIANT="${2:?missing value for --keys}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -44,12 +49,20 @@ case "$METHOD" in
   single|tmt_aux0) ;;
   *) echo "--method must be single or tmt_aux0" >&2; exit 2 ;;
 esac
+case "$KEYS_VARIANT" in
+  pca|whitened1bit) ;;
+  *) echo "--keys must be pca or whitened1bit" >&2; exit 2 ;;
+esac
 if [[ ! "$PCA_DIM" =~ ^[0-9]+$ ]] || (( PCA_DIM < 1 || PCA_DIM > 2048 )); then
   echo "--pca-dim must be an integer in [1, 2048]" >&2
   exit 2
 fi
 if [[ "$METHOD" != "single" && "$PCA_DIM" -ne 128 ]]; then
   echo "--pca-dim applies only to --method single" >&2
+  exit 2
+fi
+if [[ "$METHOD" != "single" && "$KEYS_VARIANT" != "pca" ]]; then
+  echo "--keys applies only to --method single" >&2
   exit 2
 fi
 case "$TASK_SUITE" in
@@ -106,10 +119,17 @@ if [[ "$METHOD" == "single" ]]; then
   fi
   BACKEND="single_stage"
   RESULT_METHOD="single_stage_skip"
-  RUN_NAME="d256_l4_cosine_only_balanced_rollout1_maxupd1.5_seed7_vla_dit_pca${PCA_DIM}"
+  KEY_TAG="pca${PCA_DIM}"
+  KEY_DIRECTORY="pca${PCA_DIM}_seed7"
+  if [[ "$KEYS_VARIANT" == "whitened1bit" ]]; then
+    METHOD_TAG="single-w${PCA_DIM}1bit"
+    KEY_TAG="w${PCA_DIM}1bit"
+    KEY_DIRECTORY="w${PCA_DIM}_1bit_seed7"
+  fi
+  RUN_NAME="d256_l4_cosine_only_balanced_rollout1_maxupd1.5_seed7_vla_dit_${KEY_TAG}"
   PREDICTOR="/persistent/observation_centric_predictor/${TASK_SUITE}_multitask/runs/d256_l4_cosine_only_balanced_rollout1_maxupd1.5_seed7/checkpoints/best.pt"
   ORACLE="/persistent/oracles/${TASK_NAME}_stride1"
-  PCA="/persistent/anchored_predictor/${TASK_NAME}/compression/pca${PCA_DIM}_seed7"
+  PCA="/persistent/anchored_predictor/${TASK_NAME}/compression/${KEY_DIRECTORY}"
 else
   METHOD_TAG="tmt"
   BACKEND="tmt"
@@ -172,6 +192,12 @@ complete_output() {
       grep -Fq "\"retrieval_latent_shape\":[32,${PCA_DIM}]" || return 1
     grep -Eq "\"local_task_id\"[[:space:]]*:[[:space:]]*${TASK_ID}" \
       "$directory/summary.json" || return 1
+    if [[ "$KEYS_VARIANT" == "whitened1bit" ]]; then
+      grep -Eq '"retrieval_quantization"[[:space:]]*:[[:space:]]*"rabitq_1bit"' \
+        "$directory/summary.json" || return 1
+      grep -Eq '"retrieval_nuisance_whitening"[[:space:]]*:[[:space:]]*\{' \
+        "$directory/summary.json" || return 1
+    fi
   else
     grep -Eq '"policy_type"[[:space:]]*:[[:space:]]*"tmt_skip_vla_action_head"' \
       "$directory/summary.json" || return 1
@@ -216,8 +242,12 @@ if [[ "$METHOD" == "single" ]]; then
     "${RUNTIME_HOST}${ORACLE#/persistent}/metadata.json"
     "${RUNTIME_HOST}${PCA#/persistent}/metadata.json"
     "${RUNTIME_HOST}${PCA#/persistent}/pca.npz"
-    "${RUNTIME_HOST}${PCA#/persistent}/keys.npy"
   )
+  if [[ "$KEYS_VARIANT" == "whitened1bit" ]]; then
+    required+=("${RUNTIME_HOST}${PCA#/persistent}/codes.npz")
+  else
+    required+=("${RUNTIME_HOST}${PCA#/persistent}/keys.npy")
+  fi
 else
   required+=(
     "${RUNTIME_HOST}${TMT_CHECKPOINT#/persistent}"
@@ -243,7 +273,7 @@ for skip in "${REQUESTED_SKIPS[@]}"; do
     MISSING_SKIPS+=("$skip")
   fi
 done
-echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM}"
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT}"
 echo "missing_skips=${MISSING_SKIPS[*]:-none}"
 if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
   exit 0

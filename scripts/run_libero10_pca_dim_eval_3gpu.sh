@@ -35,8 +35,12 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GROUP_RUNNER="$REPO_ROOT/scripts/run_full_skip_sweep_task_group.sh"
-LOG_ROOT="/home/cao/vla-jepa-runtime/evaluation_logs/libero10_pca${PCA_DIM}_skip06_08"
-STATE_ROOT="/home/cao/vla-jepa-runtime/evaluation_state/libero10_pca${PCA_DIM}_skip06_08"
+# The tag follows the requested skips so a later run at other rates keeps its own
+# logs and state instead of overwriting the record of an earlier sweep. The
+# default reproduces the historical `skip06_08` directories.
+SKIP_TAG="skip$(printf '%s' "$SKIPS" | tr -d '.' | tr ',' '_')"
+LOG_ROOT="/home/cao/vla-jepa-runtime/evaluation_logs/libero10_pca${PCA_DIM}_${SKIP_TAG}"
+STATE_ROOT="/home/cao/vla-jepa-runtime/evaluation_state/libero10_pca${PCA_DIM}_${SKIP_TAG}"
 QUEUE="$STATE_ROOT/tasks.tsv"
 INDEX="$STATE_ROOT/next_index"
 QUEUE_LOCK="$STATE_ROOT/queue.lock"
