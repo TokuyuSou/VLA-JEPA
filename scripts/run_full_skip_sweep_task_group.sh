@@ -7,7 +7,10 @@ Usage:
   scripts/run_full_skip_sweep_task_group.sh
     --method single|tmt_aux0 --task-suite NAME --task-id N --gpu N
     [--port N] [--workers N] [--skips CSV] [--pca-dim N]
-    [--keys pca|whitened1bit] [--dry-run]
+    [--keys pca|whitened1bit]
+    [--local-precision reference|asic_bf8_bf16] [--asic-scales PATH]
+    [--asic-output-chunk N]
+    [--dry-run]
 
 Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
 outputs are reused. Incomplete outputs created by an earlier attempt are archived
@@ -15,6 +18,11 @@ before retrying. --pca-dim changes only the post-hoc Slot-PCA retrieval width fo
 the single-stage method; its default remains 128. --keys whitened1bit swaps that
 artifact for the predictor-error-whitened 1-bit key store of the same width, which
 changes nothing else about the run.
+
+The default local precision is reference and preserves existing behavior.
+asic_bf8_bf16 replaces only local Theia, predictor/TMT, projection, and
+dictionary scoring. It defaults to the validated LIBERO-10 scale table and PCA32;
+an explicit --asic-scales path may select another compatible frozen table.
 EOF
 }
 
@@ -26,7 +34,12 @@ PORT=""
 WORKERS=8
 SKIPS_CSV="0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0"
 PCA_DIM=128
+PCA_DIM_SET=0
 KEYS_VARIANT=pca
+LOCAL_PRECISION=reference
+ASIC_SCALES=""
+ASIC_OUTPUT_CHUNK=32
+ASIC_OUTPUT_CHUNK_SET=0
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -37,8 +50,15 @@ while [[ $# -gt 0 ]]; do
     --port) PORT="${2:?missing value for --port}"; shift 2 ;;
     --workers) WORKERS="${2:?missing value for --workers}"; shift 2 ;;
     --skips) SKIPS_CSV="${2:?missing value for --skips}"; shift 2 ;;
-    --pca-dim) PCA_DIM="${2:?missing value for --pca-dim}"; shift 2 ;;
+    --pca-dim) PCA_DIM="${2:?missing value for --pca-dim}"; PCA_DIM_SET=1; shift 2 ;;
     --keys) KEYS_VARIANT="${2:?missing value for --keys}"; shift 2 ;;
+    --local-precision) LOCAL_PRECISION="${2:?missing value for --local-precision}"; shift 2 ;;
+    --asic-scales) ASIC_SCALES="${2:?missing value for --asic-scales}"; shift 2 ;;
+    --asic-output-chunk)
+      ASIC_OUTPUT_CHUNK="${2:?missing value for --asic-output-chunk}"
+      ASIC_OUTPUT_CHUNK_SET=1
+      shift 2
+      ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -53,6 +73,41 @@ case "$KEYS_VARIANT" in
   pca|whitened1bit) ;;
   *) echo "--keys must be pca or whitened1bit" >&2; exit 2 ;;
 esac
+case "$LOCAL_PRECISION" in
+  reference|asic_bf8_bf16) ;;
+  *) echo "--local-precision must be reference or asic_bf8_bf16" >&2; exit 2 ;;
+esac
+if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+  if [[ "$PCA_DIM_SET" -eq 0 && "$METHOD" == "single" ]]; then
+    PCA_DIM=32
+  fi
+  if [[ -z "$ASIC_SCALES" ]]; then
+    if [[ "$TASK_SUITE" != "libero_10" ]]; then
+      echo "non-LIBERO-10 ASIC runs require an explicitly compatible --asic-scales" >&2
+      exit 2
+    fi
+    ASIC_SCALES="/persistent/asic_precision/pca32_bf8_bf16_c32_q64_v1/scales.json"
+  fi
+  if [[ "$ASIC_SCALES" != /persistent/* ]]; then
+    echo "--asic-scales must be a /persistent path visible in the policy container" >&2
+    exit 2
+  fi
+  if [[ "$METHOD" == "single" && "$KEYS_VARIANT" != "pca" ]]; then
+    echo "ASIC single-stage mode requires float16 PCA keys" >&2
+    exit 2
+  fi
+elif [[ -n "$ASIC_SCALES" ]]; then
+  echo "--asic-scales is only valid with --local-precision asic_bf8_bf16" >&2
+  exit 2
+elif [[ "$ASIC_OUTPUT_CHUNK_SET" -eq 1 ]]; then
+  echo "--asic-output-chunk is only valid with --local-precision asic_bf8_bf16" >&2
+  exit 2
+fi
+if [[ ! "$ASIC_OUTPUT_CHUNK" =~ ^[0-9]+$ ]] ||
+   (( ASIC_OUTPUT_CHUNK < 1 || ASIC_OUTPUT_CHUNK > 65536 )); then
+  echo "--asic-output-chunk must be an integer in [1, 65536]" >&2
+  exit 2
+fi
 if [[ ! "$PCA_DIM" =~ ^[0-9]+$ ]] || (( PCA_DIM < 1 || PCA_DIM > 2048 )); then
   echo "--pca-dim must be an integer in [1, 2048]" >&2
   exit 2
@@ -134,10 +189,15 @@ else
   METHOD_TAG="tmt"
   BACKEND="tmt"
   RESULT_METHOD="tmt_skip"
-  RUN_NAME="d192_l3_seed7_suite_aux0"
-  TMT_RUN="/persistent/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}"
+  MODEL_RUN_NAME="d192_l3_seed7_suite_aux0"
+  RUN_NAME="$MODEL_RUN_NAME"
+  TMT_RUN="/persistent/tmt_retriever/${TASK_SUITE}_suite/runs/${MODEL_RUN_NAME}"
   TMT_CHECKPOINT="${TMT_RUN}/model_best.pt"
   TMT_DICTIONARY="${TMT_RUN}/dictionary_task${TASK_PADDED}.npz"
+fi
+if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+  METHOD_TAG="${METHOD_TAG}-asic"
+  RUN_NAME="${RUN_NAME}_asic_bf8_bf16"
 fi
 
 SERVER_NAME="cao-sweep-${METHOD_TAG}-${SUITE_TAG}-t${TASK_ID}-g${GPU_ID}"
@@ -204,6 +264,20 @@ complete_output() {
     grep -Fq "${TMT_CHECKPOINT}" "$directory/summary.json" || return 1
     grep -Fq "${TMT_DICTIONARY}" "$directory/summary.json" || return 1
   fi
+  if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+    grep -Eq '"local_precision"[[:space:]]*:[[:space:]]*"asic_bf8_bf16"' \
+      "$directory/summary.json" || return 1
+    grep -Fq "\"scale_table\": \"${ASIC_SCALES}\"" \
+      "$directory/summary.json" || return 1
+    if grep -Eq '"simulator_output_chunk"[[:space:]]*:' \
+      "$directory/summary.json"; then
+      grep -Eq "\"simulator_output_chunk\"[[:space:]]*:[[:space:]]*${ASIC_OUTPUT_CHUNK}" \
+        "$directory/summary.json" || return 1
+    elif [[ "$ASIC_OUTPUT_CHUNK" -ne 32 ]]; then
+      # Results predating this metadata field used the server default of 32.
+      return 1
+    fi
+  fi
   return 0
 }
 
@@ -252,15 +326,30 @@ else
   required+=(
     "${RUNTIME_HOST}${TMT_CHECKPOINT#/persistent}"
     "${RUNTIME_HOST}${TMT_DICTIONARY#/persistent}"
-    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}/dataset_summary.json"
+    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${MODEL_RUN_NAME}/dataset_summary.json"
   )
+fi
+if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+  required+=("${RUNTIME_HOST}${ASIC_SCALES#/persistent}")
 fi
 for input in "${required[@]}"; do
   [[ -s "$input" ]] || { echo "missing required input: $input" >&2; exit 1; }
 done
+if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+  scale_host="${RUNTIME_HOST}${ASIC_SCALES#/persistent}"
+  grep -Eq '"format"[[:space:]]*:[[:space:]]*"OCP_E5M2"' "$scale_host" ||
+    { echo "ASIC scale table is not OCP E5M2: $scale_host" >&2; exit 1; }
+  if [[ "$METHOD" == "single" ]]; then
+    grep -Fq "\"pca${PCA_DIM}.task${TASK_ID}.project.left\"" "$scale_host" ||
+      { echo "ASIC scale table has no PCA${PCA_DIM} task${TASK_ID} scale" >&2; exit 1; }
+  else
+    grep -Fq '"tmt.output_proj.activation"' "$scale_host" ||
+      { echo "ASIC scale table has no TMT scales" >&2; exit 1; }
+  fi
+fi
 if [[ "$METHOD" == "tmt_aux0" ]]; then
   grep -Eq '"stride"[[:space:]]*:[[:space:]]*1' \
-    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${RUN_NAME}/dataset_summary.json" ||
+    "${RUNTIME_HOST}/tmt_retriever/${TASK_SUITE}_suite/runs/${MODEL_RUN_NAME}/dataset_summary.json" ||
     { echo "TMT dataset is not stride=1" >&2; exit 1; }
 fi
 
@@ -273,7 +362,7 @@ for skip in "${REQUESTED_SKIPS[@]}"; do
     MISSING_SKIPS+=("$skip")
   fi
 done
-echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT}"
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK}"
 echo "missing_skips=${MISSING_SKIPS[*]:-none}"
 if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
   exit 0
@@ -289,6 +378,13 @@ if timeout 1 bash -c "</dev/tcp/127.0.0.1/${PORT}" 2>/dev/null; then
 fi
 
 ACTIVE_SERVER="$SERVER_NAME"
+PRECISION_ARGS=(--local-precision "$LOCAL_PRECISION")
+if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
+  PRECISION_ARGS+=(
+    --asic-scales "$ASIC_SCALES"
+    --asic-output-chunk "$ASIC_OUTPUT_CHUNK"
+  )
+fi
 if [[ "$METHOD" == "single" ]]; then
   VLA_GPU="$GPU_ID" docker compose -f "$POLICY_COMPOSE" run -d \
     --name "$SERVER_NAME" -e "NVIDIA_VISIBLE_DEVICES=${GPU_ID}" \
@@ -301,6 +397,7 @@ if [[ "$METHOD" == "single" ]]; then
     --exact-backend vla_action_head \
     --unnorm-key franka \
     --task-id "$TASK_ID" \
+    "${PRECISION_ARGS[@]}" \
     --theia-local-files-only \
     --port "$PORT" --cuda 0 --use_bf16
 else
@@ -311,6 +408,7 @@ else
     --ckpt_path "$VLA_CHECKPOINT" \
     --tmt-checkpoint "$TMT_CHECKPOINT" \
     --dictionary "$TMT_DICTIONARY" \
+    "${PRECISION_ARGS[@]}" \
     --unnorm-key franka --use_bf16 --theia-local-files-only \
     --cuda 0 --port "$PORT"
 fi
@@ -336,15 +434,22 @@ fi
 
 metadata_ready=0
 for _ in $(seq 1 30); do
+  precision_ready=1
+  if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]] &&
+     ! docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$ASIC_SCALES"; then
+    precision_ready=0
+  fi
   if [[ "$METHOD" == "single" ]]; then
     if docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$PREDICTOR" &&
-       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$PCA"; then
+       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$PCA" &&
+       [[ "$precision_ready" -eq 1 ]]; then
       metadata_ready=1
       break
     fi
   else
     if docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$TMT_CHECKPOINT" &&
-       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$TMT_DICTIONARY"; then
+       docker logs "$SERVER_NAME" 2>&1 | grep -Fq "$TMT_DICTIONARY" &&
+       [[ "$precision_ready" -eq 1 ]]; then
       metadata_ready=1
       break
     fi
@@ -376,6 +481,7 @@ for skip in "${MISSING_SKIPS[@]}"; do
       --host 127.0.0.1 --port "$PORT" \
       --task-suite "$TASK_SUITE" --task-id "$TASK_ID" \
       --start-trial 0 --trials 50 --workers "$WORKERS" \
+      --expected-local-precision "$LOCAL_PRECISION" \
       --skip-rate "$skip" --seed 7 --num-steps-wait 10 --max-steps "$MAX_STEPS"; then
       mkdir -p "$host_output"
       docker logs "$SERVER_NAME" > "$host_output/server.log" 2>&1 || true

@@ -32,6 +32,12 @@ def main() -> int:
         default="single_stage",
         help="single-episode evaluator; the default preserves the existing behavior",
     )
+    parser.add_argument(
+        "--expected-local-precision",
+        choices=("reference", "asic_bf8_bf16"),
+        default=None,
+        help="fail before rollout if server metadata reports a different local path",
+    )
     args = parser.parse_args()
 
     if args.trials <= 0:
@@ -89,6 +95,11 @@ def main() -> int:
                 "--output",
                 str(shard),
             ]
+            if args.expected_local_precision is not None:
+                command += [
+                    "--expected-local-precision",
+                    args.expected_local_precision,
+                ]
             processes.append(
                 subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True)
             )

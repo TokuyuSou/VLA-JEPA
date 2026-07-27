@@ -271,6 +271,30 @@ scripts/run_full_skip_sweep_task_group.sh \
   --gpu 0 --workers 8 --skips 0.6,0.8
 ```
 
+### Optional BF8/BF16 ASIC numerical path
+
+The server defaults to `--local-precision reference`, preserving the existing
+Theia, predictor/TMT, and retrieval implementation. The opt-in
+`asic_bf8_bf16` mode changes only local decisions; exact VLA-JEPA/DiT calls,
+scheduling, and evaluator behavior are unchanged:
+
+```bash
+scripts/run_full_skip_sweep_task_group.sh \
+  --method single --task-suite libero_10 --task-id 0 --gpu 0 \
+  --local-precision asic_bf8_bf16 --dry-run
+
+scripts/run_full_skip_sweep_task_group.sh \
+  --method tmt_aux0 --task-suite libero_10 --task-id 0 --gpu 0 \
+  --local-precision asic_bf8_bf16 --dry-run
+```
+
+The LIBERO-10 default selects PCA32 for single-stage and reads
+`/persistent/asic_precision/pca32_bf8_bf16_c32_q64_v1/scales.json`. Use
+`--asic-scales /persistent/.../scales.json` for another table calibrated against
+the exact checkpoint suite. ASIC and reference result run names differ, and the
+runner validates `local_precision` and the scale path in result metadata before
+reuse. See `asic_precision/README.md` for the numerical contract.
+
 Use `--dry-run` first to validate artifacts and list incomplete conditions
 without starting a container. The full four-suite, two-method, skip
 `0.1,...,1.0` dynamic three-GPU queue is:

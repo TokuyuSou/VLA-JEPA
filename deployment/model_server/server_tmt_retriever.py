@@ -11,6 +11,16 @@ import numpy as np
 import torch
 
 from deployment.model_server.tools.websocket_policy_server import WebsocketPolicyServer
+from examples.LIBERO.asic_precision import (
+    LOCAL_PRECISIONS,
+    AsicSimulator,
+    ScaleTable,
+)
+from examples.LIBERO.asic_precision.modeling import (
+    bf16_top1,
+    theia_grid_tokens,
+    tmt_embedding,
+)
 from examples.LIBERO.latent_predictor.vision import FrozenTheia, grid_tokens
 from examples.LIBERO.tmt_retriever.config import ModelConfig
 from examples.LIBERO.tmt_retriever.model import TMTEncoder
@@ -39,10 +49,19 @@ class TMTVLAJEPAService:
         theia_local_files_only: bool,
         unnorm_key: str | None,
         deployment_weight: str = "0.5",
+        local_precision: str = "reference",
+        asic_scales: Path | None = None,
+        asic_output_chunk: int = 32,
     ) -> None:
         self.vla = vla
         self.device = device
         self.use_bf16 = bool(use_bf16 and device.type == "cuda")
+        if local_precision not in LOCAL_PRECISIONS:
+            raise ValueError(
+                f"local_precision must be one of {LOCAL_PRECISIONS}, "
+                f"got {local_precision!r}"
+            )
+        self.local_precision = local_precision
         _, normalization = read_mode_config(vla_checkpoint)
         if unnorm_key is None:
             if len(normalization) != 1:
@@ -149,6 +168,34 @@ class TMTVLAJEPAService:
         self.tmt_checkpoint = str(tmt_checkpoint.resolve())
         self.dictionary_path = str(dictionary_path.resolve())
         self.best_epoch = int(checkpoint["best_epoch"])
+        self.asic = None
+        self.asic_keys = None
+        if self.local_precision == "asic_bf8_bf16":
+            if asic_scales is None:
+                raise ValueError("ASIC local precision requires --asic-scales")
+            if (
+                config.latent_tokens
+                or config.latent_pool_seeds
+                or config.task_count
+                or not config.use_previous_observation
+            ):
+                raise ValueError(
+                    "ASIC TMT runtime supports the reference suite_aux0 checkpoint"
+                )
+            scales = ScaleTable.load(asic_scales)
+            required = (
+                "theia.patch.activation",
+                "theia.patch.weight",
+                "tmt.img_proj.activation",
+                "tmt.img_proj.weight",
+                "tmt.output_proj.activation",
+                "tmt.output_proj.weight",
+            )
+            missing = [name for name in required if name not in scales.scales]
+            if missing:
+                raise ValueError(f"ASIC scale table is incompatible: missing {missing}")
+            self.asic = AsicSimulator(scales, output_chunk=asic_output_chunk)
+            self.asic_keys = self.keys.to(torch.bfloat16)
 
     @property
     def metadata(self) -> dict:
@@ -174,6 +221,21 @@ class TMTVLAJEPAService:
             "task_id": self.task_id,
             "unnorm_key": self.unnorm_key,
             "theia_model": FrozenTheia.MODEL_NAME,
+            "local_precision": self.local_precision,
+            "local_numeric_contract": (
+                {
+                    **self.asic.scales.metadata,
+                    "simulator_output_chunk": self.asic.output_chunk,
+                }
+                if self.asic is not None
+                else None
+            ),
+            "local_dictionary_key_dtype": (
+                "bfloat16" if self.asic is not None else str(self.keys.dtype)
+            ),
+            "local_retrieval_score": (
+                "bf16_dot_product" if self.asic is not None else "reference_cdist"
+            ),
         }
 
     def _unnormalize(self, normalized: np.ndarray) -> np.ndarray:
@@ -272,33 +334,57 @@ class TMTVLAJEPAService:
             z0 = torch.nn.functional.normalize(z0, dim=-1)
         else:
             z0 = None
-        with torch.inference_mode(), torch.autocast(
-            device_type=self.device.type,
-            dtype=torch.bfloat16,
-            enabled=self.use_bf16,
-        ):
-            visual = grid_tokens(self.vision, primary, wrist, grid=7)
-            query, _ = self.tmt.embed(
-                image_current=visual[:batch],
-                image_previous=visual[batch:],
-                previous_actions=actions,
-                current_proprio=proprio,
-                initial_latent=z0,
-                task_id=(
-                    torch.full(
-                        (batch,),
-                        self.task_id,
-                        dtype=torch.long,
-                        device=self.device,
+        with torch.inference_mode():
+            if self.asic is not None:
+                visual = theia_grid_tokens(
+                    self.asic, self.vision, primary, wrist, grid=7
+                )
+                query = tmt_embedding(
+                    self.asic,
+                    self.tmt,
+                    image_current=visual[:batch],
+                    image_previous=visual[batch:],
+                    previous_actions=actions,
+                    current_proprio=proprio,
+                )
+                if self.asic_keys is None:
+                    raise RuntimeError("ASIC TMT dictionary is not initialized")
+                best_similarity, best = bf16_top1(
+                    self.asic, query, self.asic_keys
+                )
+                # Reporting only; selection above is the authoritative BF16 dot.
+                best_distance = torch.sqrt(
+                    torch.clamp(2.0 - 2.0 * best_similarity.float(), min=0.0)
+                )
+            else:
+                with torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.bfloat16,
+                    enabled=self.use_bf16,
+                ):
+                    visual = grid_tokens(self.vision, primary, wrist, grid=7)
+                    query, _ = self.tmt.embed(
+                        image_current=visual[:batch],
+                        image_previous=visual[batch:],
+                        previous_actions=actions,
+                        current_proprio=proprio,
+                        initial_latent=z0,
+                        task_id=(
+                            torch.full(
+                                (batch,),
+                                self.task_id,
+                                dtype=torch.long,
+                                device=self.device,
+                            )
+                            if self.task_id is not None
+                            else None
+                        ),
                     )
-                    if self.task_id is not None
-                    else None
-                ),
-            )
-        distance = torch.cdist(query.float(), self.keys)
-        best_distance, best = distance.min(dim=1)
+                distance = torch.cdist(query.float(), self.keys)
+                best_distance, best = distance.min(dim=1)
+                best_similarity = None
         rows = best.cpu().numpy()
-        return {
+        result = {
             "inference_mode": "local",
             "actions": self.values[rows].copy(),
             "retrieval_row": rows.astype(np.int64),
@@ -307,6 +393,11 @@ class TMTVLAJEPAService:
             "retrieval_frame": self.frames[rows].copy(),
             "retrieval_source_row": self.source_rows[rows].copy(),
         }
+        if best_similarity is not None:
+            result["retrieval_similarity"] = (
+                best_similarity.float().cpu().numpy()
+            )
+        return result
 
     def predict_action(self, batch_images, instructions, inference_mode="exact", **kwargs) -> dict:
         if any(instruction != self.instruction for instruction in instructions):
@@ -346,6 +437,19 @@ def build_argparser() -> argparse.ArgumentParser:
         help="'trained' keeps the checkpoint's learned branch weight; otherwise a "
         "float in (0,1) applied to live queries and validated against the dictionary",
     )
+    parser.add_argument(
+        "--local-precision",
+        choices=LOCAL_PRECISIONS,
+        default="reference",
+        help="reference preserves the existing local path; asic_bf8_bf16 uses "
+        "OCP-E5M2 operands and an explicit BF16 accumulator",
+    )
+    parser.add_argument(
+        "--asic-scales",
+        type=Path,
+        help="frozen static per-tensor scale JSON; required for ASIC precision",
+    )
+    parser.add_argument("--asic-output-chunk", type=int, default=32)
     return parser
 
 
@@ -365,6 +469,9 @@ def main(args: argparse.Namespace) -> None:
         args.theia_local_files_only,
         args.unnorm_key,
         deployment_weight=args.deployment_weight,
+        local_precision=args.local_precision,
+        asic_scales=args.asic_scales,
+        asic_output_chunk=args.asic_output_chunk,
     )
     logging.info("creating TMT/VLA-JEPA server on %s", socket.gethostname())
     logging.info("metadata=%s", policy.metadata)

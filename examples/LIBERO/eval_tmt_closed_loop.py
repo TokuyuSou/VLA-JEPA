@@ -125,6 +125,15 @@ def evaluate(args: argparse.Namespace) -> None:
     metadata = client.get_server_metadata()
     if metadata.get("policy_type") != "tmt_skip_vla_action_head":
         raise ValueError(f"wrong policy server: {metadata}")
+    if (
+        args.expected_local_precision is not None
+        and metadata.get("local_precision") != args.expected_local_precision
+    ):
+        raise ValueError(
+            "server local precision differs: "
+            f"{metadata.get('local_precision')!r} != "
+            f"{args.expected_local_precision!r}"
+        )
     if metadata.get("exact_flow_matching_dit") != "called":
         raise ValueError("exact backend does not declare full VLA-JEPA inference")
     if metadata.get("instruction") != task.language:
@@ -346,6 +355,11 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--num-steps-wait", type=int, default=10)
     parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument(
+        "--expected-local-precision",
+        choices=("reference", "asic_bf8_bf16"),
+        default=None,
+    )
     parser.add_argument("--output", type=Path, required=True)
     return parser
 

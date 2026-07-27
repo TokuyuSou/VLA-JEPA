@@ -12,6 +12,18 @@ import torch
 
 from deployment.model_server.server_embodied_oracle import EmbodiedOraclePolicy
 from deployment.model_server.tools.websocket_policy_server import WebsocketPolicyServer
+from examples.LIBERO.asic_precision import (
+    LOCAL_PRECISIONS,
+    AsicSimulator,
+    ScaleTable,
+)
+from examples.LIBERO.asic_precision.modeling import (
+    bf16_top1,
+    pca_query,
+    single_stage_prediction,
+    theia_grid_tokens,
+)
+from examples.LIBERO.latent_compression import SlotPCAKeyStore
 from examples.LIBERO.latent_predictor.data import state_delta
 from examples.LIBERO.latent_predictor.vision import FrozenTheia, grid_tokens
 from examples.LIBERO.observation_centric_predictor.config import ModelConfig
@@ -44,9 +56,18 @@ class SingleStageSkipPolicy:
         exact_backend: str = "vla_action_head",
         vla_checkpoint: str | Path | None = None,
         unnorm_key: str | None = None,
+        local_precision: str = "reference",
+        asic_scales: str | Path | None = None,
+        asic_output_chunk: int = 32,
     ) -> None:
         self.device = device
         self.use_bf16 = bool(use_bf16 and device.type == "cuda")
+        if local_precision not in LOCAL_PRECISIONS:
+            raise ValueError(
+                f"local_precision must be one of {LOCAL_PRECISIONS}, "
+                f"got {local_precision!r}"
+            )
+        self.local_precision = local_precision
         if exact_backend not in EXACT_BACKENDS:
             raise ValueError(
                 f"exact_backend must be one of {EXACT_BACKENDS}, got {exact_backend!r}"
@@ -97,6 +118,44 @@ class SingleStageSkipPolicy:
                 f"predictor horizon {config.action_horizon} != dictionary horizon {dictionary_horizon}"
             )
         self.model_token_space = self.exact.retrieval.token_space(model_latent_shape)
+        self.asic = None
+        self.asic_keys = None
+        self.asic_slot_mean = None
+        self.asic_components = None
+        self.asic_pca_prefix = None
+        if self.local_precision == "asic_bf8_bf16":
+            if asic_scales is None:
+                raise ValueError("ASIC local precision requires --asic-scales")
+            if not isinstance(self.exact.key_store, SlotPCAKeyStore):
+                raise ValueError(
+                    "ASIC single-stage retrieval requires float16 Slot-PCA keys"
+                )
+            scales = ScaleTable.load(asic_scales)
+            self.asic = AsicSimulator(scales, output_chunk=asic_output_chunk)
+            key_store = self.exact.key_store
+            pca_dim = int(key_store.latent_shape[1])
+            self.asic_pca_prefix = f"pca{pca_dim}.task{self.task_id}"
+            required = (
+                "theia.patch.activation",
+                "theia.patch.weight",
+                "single.latent_proj.activation",
+                "single.latent_proj.weight",
+                f"{self.asic_pca_prefix}.project.left",
+                f"{self.asic_pca_prefix}.project.right",
+            )
+            missing = [name for name in required if name not in scales.scales]
+            if missing:
+                raise ValueError(f"ASIC scale table is incompatible: missing {missing}")
+            self.asic_keys = torch.from_numpy(
+                np.array(key_store.keys, dtype=np.float32, copy=True)
+                .reshape(len(key_store.keys), -1)
+            ).to(device=device, dtype=torch.bfloat16)
+            self.asic_slot_mean = torch.from_numpy(
+                key_store.slot_mean.copy()
+            ).to(device)
+            self.asic_components = torch.from_numpy(
+                key_store.components.copy()
+            ).to(device)
 
     @property
     def metadata(self) -> dict:
@@ -125,6 +184,21 @@ class SingleStageSkipPolicy:
                 "predictor_epoch": self.checkpoint_epoch,
                 "theia_model": FrozenTheia.MODEL_NAME,
                 "local_task_id": self.task_id,
+                "local_precision": self.local_precision,
+                "local_numeric_contract": (
+                    {
+                        **self.asic.scales.metadata,
+                        "simulator_output_chunk": self.asic.output_chunk,
+                    }
+                    if self.asic is not None
+                    else None
+                ),
+                "local_dictionary_key_dtype": (
+                    "bfloat16" if self.asic is not None else str(self.exact.keys.dtype)
+                ),
+                "local_retrieval_score": (
+                    "bf16_dot_product" if self.asic is not None else "reference"
+                ),
                 "posthoc_retrieval_projection": (
                     self.model_token_space == "source"
                     and self.exact.retrieval.retrieval_key_space != "full_vla_tokens"
@@ -151,6 +225,36 @@ class SingleStageSkipPolicy:
         # compatibility with existing token-retrieval result readers.
         result["actions"] = result["retrieved_actions"]
         return result
+
+    def _asic_retrieve(self, tokens: torch.Tensor) -> dict:
+        if (
+            self.asic is None
+            or self.asic_keys is None
+            or self.asic_slot_mean is None
+            or self.asic_components is None
+            or self.asic_pca_prefix is None
+        ):
+            raise RuntimeError("ASIC retrieval is not initialized")
+        query = pca_query(
+            self.asic,
+            tokens,
+            self.asic_slot_mean,
+            self.asic_components,
+            prefix=self.asic_pca_prefix,
+        )
+        similarity, row = bf16_top1(self.asic, query, self.asic_keys)
+        rows = row.cpu().numpy().astype(np.int64)
+        tokens_np = tokens.float().cpu().numpy()
+        dictionary = self.exact.dictionary
+        return {
+            "retrieved_actions": dictionary.actions[rows].copy(),
+            "actions": dictionary.actions[rows].copy(),
+            "embodied_action_tokens": tokens_np,
+            "retrieval_row": rows,
+            "retrieval_similarity": similarity.float().cpu().numpy(),
+            "retrieval_episode": dictionary.episode_index[rows].copy(),
+            "retrieval_frame": dictionary.frame_index[rows].copy(),
+        }
 
     def _exact_action_head(self, batch_images, instructions, **kwargs) -> dict:
         kwargs.pop("output_mode", None)
@@ -219,27 +323,48 @@ class SingleStageSkipPolicy:
             device=self.device,
         )
 
-        with torch.inference_mode(), torch.autocast(
-            device_type=self.device.type,
-            dtype=torch.bfloat16,
-            enabled=self.use_bf16,
-        ):
-            latest_vision = grid_tokens(self.vision, primary_tensor, wrist_tensor)
-            output = self.predictor(
-                previous_tokens=previous,
-                actions=actions,
-                state_before=before,
-                state_after=after,
-                # The single-stage model validates but deliberately ignores this input.
-                vision_before=torch.zeros_like(latest_vision),
-                vision_after=latest_vision,
-                task_id=torch.full(
-                    (len(previous),), self.task_id, dtype=torch.long, device=self.device
-                ),
-                delta_state=delta,
-            )
-        tokens = output["corrected_tokens"].float().cpu().numpy()
-        result = self._retrieve(tokens)
+        task_id = torch.full(
+            (len(previous),), self.task_id, dtype=torch.long, device=self.device
+        )
+        with torch.inference_mode():
+            if self.asic is not None:
+                latest_vision = theia_grid_tokens(
+                    self.asic, self.vision, primary_tensor, wrist_tensor
+                )
+                output = single_stage_prediction(
+                    self.asic,
+                    self.predictor,
+                    previous_tokens=previous,
+                    actions=actions,
+                    state_before=before,
+                    state_after=after,
+                    vision_after=latest_vision,
+                    task_id=task_id,
+                    delta_state=delta,
+                )
+                result = self._asic_retrieve(output["corrected_tokens"])
+            else:
+                with torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.bfloat16,
+                    enabled=self.use_bf16,
+                ):
+                    latest_vision = grid_tokens(
+                        self.vision, primary_tensor, wrist_tensor
+                    )
+                    output = self.predictor(
+                        previous_tokens=previous,
+                        actions=actions,
+                        state_before=before,
+                        state_after=after,
+                        # Validated but deliberately ignored by this model.
+                        vision_before=torch.zeros_like(latest_vision),
+                        vision_after=latest_vision,
+                        task_id=task_id,
+                        delta_state=delta,
+                    )
+                tokens = output["corrected_tokens"].float().cpu().numpy()
+                result = self._retrieve(tokens)
         result["update_norm"] = output["update_norm"].float().cpu().numpy()
         result["inference_mode"] = "local"
         return result
@@ -294,6 +419,18 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--use_bf16", action="store_true")
     parser.add_argument("--theia-local-files-only", action="store_true")
     parser.add_argument("--task-id", type=int, default=0)
+    parser.add_argument(
+        "--local-precision",
+        choices=LOCAL_PRECISIONS,
+        default="reference",
+        help="reference preserves the existing local path; asic_bf8_bf16 uses "
+        "OCP-E5M2 operands and an explicit BF16 accumulator",
+    )
+    parser.add_argument(
+        "--asic-scales",
+        help="frozen static per-tensor scale JSON; required for ASIC precision",
+    )
+    parser.add_argument("--asic-output-chunk", type=int, default=32)
     return parser
 
 
@@ -315,6 +452,9 @@ def main(args: argparse.Namespace) -> None:
         exact_backend=args.exact_backend,
         vla_checkpoint=args.ckpt_path,
         unnorm_key=args.unnorm_key,
+        local_precision=args.local_precision,
+        asic_scales=args.asic_scales,
+        asic_output_chunk=args.asic_output_chunk,
     )
     logging.info("Creating single-stage skip server (host: %s)", socket.gethostname())
     logging.info("Server metadata: %s", policy.metadata)
