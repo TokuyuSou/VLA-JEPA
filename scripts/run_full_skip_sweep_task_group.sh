@@ -12,7 +12,9 @@ Usage:
     [--asic-output-chunk N]
     [--libero-plus-root PATH --libero-plus-python PATH]
     [--libero-plus-config PATH]
+    [--libero-plus-docker-image IMAGE]
     [--libero-plus-category NAME]
+    [--libero-plus-subset PATH] [--libero-plus-run-tag NAME]
     [--dry-run]
 
 Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
@@ -30,7 +32,8 @@ an explicit --asic-scales path may select another compatible frozen table.
 --libero-plus-root activates the zero-shot protocol: the ordinary LIBERO
 checkpoint, task-local model, and dictionary are unchanged, while every selected
 LIBERO-Plus variant is evaluated once. The evaluator runs with the supplied
-LIBERO-Plus virtual-environment Python. Its default skips are 0.0,0.6,0.8.
+LIBERO-Plus virtual-environment Python, or inside --libero-plus-docker-image.
+Its default skips are 0.0,0.6,0.8.
 EOF
 }
 
@@ -52,7 +55,10 @@ ASIC_OUTPUT_CHUNK_SET=0
 LIBERO_PLUS_ROOT=""
 LIBERO_PLUS_PYTHON=""
 LIBERO_PLUS_CONFIG=""
+LIBERO_PLUS_DOCKER_IMAGE=""
 LIBERO_PLUS_CATEGORY=""
+LIBERO_PLUS_SUBSET=""
+LIBERO_PLUS_RUN_TAG=""
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -75,7 +81,13 @@ while [[ $# -gt 0 ]]; do
     --libero-plus-root) LIBERO_PLUS_ROOT="${2:?missing value for --libero-plus-root}"; shift 2 ;;
     --libero-plus-python) LIBERO_PLUS_PYTHON="${2:?missing value for --libero-plus-python}"; shift 2 ;;
     --libero-plus-config) LIBERO_PLUS_CONFIG="${2:?missing value for --libero-plus-config}"; shift 2 ;;
+    --libero-plus-docker-image)
+      LIBERO_PLUS_DOCKER_IMAGE="${2:?missing value for --libero-plus-docker-image}"
+      shift 2
+      ;;
     --libero-plus-category) LIBERO_PLUS_CATEGORY="${2:?missing value for --libero-plus-category}"; shift 2 ;;
+    --libero-plus-subset) LIBERO_PLUS_SUBSET="${2:?missing value for --libero-plus-subset}"; shift 2 ;;
+    --libero-plus-run-tag) LIBERO_PLUS_RUN_TAG="${2:?missing value for --libero-plus-run-tag}"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -85,16 +97,32 @@ done
 PLUS_MODE=0
 if [[ -n "$LIBERO_PLUS_ROOT" || -n "$LIBERO_PLUS_PYTHON" ||
       -n "$LIBERO_PLUS_CONFIG" ||
-      -n "$LIBERO_PLUS_CATEGORY" ]]; then
+      -n "$LIBERO_PLUS_DOCKER_IMAGE" ||
+      -n "$LIBERO_PLUS_CATEGORY" ||
+      -n "$LIBERO_PLUS_SUBSET" ||
+      -n "$LIBERO_PLUS_RUN_TAG" ]]; then
   PLUS_MODE=1
-  if [[ -z "$LIBERO_PLUS_ROOT" || -z "$LIBERO_PLUS_PYTHON" ||
-        -z "$LIBERO_PLUS_CONFIG" ]]; then
-    echo "LIBERO-Plus mode requires --libero-plus-root, --libero-plus-python, and --libero-plus-config" >&2
+  if [[ -z "$LIBERO_PLUS_ROOT" || -z "$LIBERO_PLUS_CONFIG" ]]; then
+    echo "LIBERO-Plus mode requires --libero-plus-root and --libero-plus-config" >&2
+    exit 2
+  fi
+  if [[ -n "$LIBERO_PLUS_PYTHON" && -n "$LIBERO_PLUS_DOCKER_IMAGE" ]] ||
+     [[ -z "$LIBERO_PLUS_PYTHON" && -z "$LIBERO_PLUS_DOCKER_IMAGE" ]]; then
+    echo "LIBERO-Plus mode requires exactly one of --libero-plus-python or --libero-plus-docker-image" >&2
     exit 2
   fi
   if [[ "$SKIPS_SET" -eq 0 ]]; then
     SKIPS_CSV="0.0,0.6,0.8"
   fi
+  if [[ -n "$LIBERO_PLUS_SUBSET" && -z "$LIBERO_PLUS_RUN_TAG" ]]; then
+    echo "--libero-plus-subset requires --libero-plus-run-tag" >&2
+    exit 2
+  fi
+fi
+if [[ -n "$LIBERO_PLUS_RUN_TAG" ]] &&
+   [[ ! "$LIBERO_PLUS_RUN_TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+  echo "--libero-plus-run-tag contains unsupported characters" >&2
+  exit 2
 fi
 
 case "$METHOD" in
@@ -205,19 +233,79 @@ TASK_PADDED="$(printf '%02d' "$TASK_ID")"
 EXPECTED_TRIALS=50
 LIBERO_PLUS_MANIFEST=""
 LIBERO_PLUS_CATEGORY_ARGS=()
+LIBERO_PLUS_SUBSET_ARGS=()
+LIBERO_PLUS_SUBSET_SHA256=""
+
+run_libero_plus_python() {
+  if [[ -n "$LIBERO_PLUS_PYTHON" ]]; then
+    env \
+      HOME="${RESULT_HOST}/home" \
+      XDG_CACHE_HOME="${RESULT_HOST}/cache" \
+      MPLCONFIGDIR="${RESULT_HOST}/cache/matplotlib" \
+      TMPDIR="${RESULT_HOST}/tmp" \
+      LIBERO_CONFIG_PATH="$LIBERO_PLUS_CONFIG" \
+      PYTHONPATH="${LIBERO_PLUS_ROOT}:${REPO_ROOT}:${PYTHONPATH:-}" \
+      PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONNOUSERSITE=1 \
+      MUJOCO_GL=egl \
+      PYOPENGL_PLATFORM=egl \
+      MUJOCO_EGL_DEVICE_ID="$GPU_ID" \
+      FFMPEG_THREADS=1 \
+      OMP_NUM_THREADS=1 \
+      "$LIBERO_PLUS_PYTHON" "$@"
+    return
+  fi
+  docker run --rm --init --network host \
+    --gpus "device=${GPU_ID}" \
+    --shm-size 1gb \
+    -e "HOME=${RESULT_HOST}/home" \
+    -e "XDG_CACHE_HOME=${RESULT_HOST}/cache" \
+    -e "MPLCONFIGDIR=${RESULT_HOST}/cache/matplotlib" \
+    -e "TMPDIR=${RESULT_HOST}/tmp" \
+    -e "LIBERO_CONFIG_PATH=${LIBERO_PLUS_CONFIG}" \
+    -e "PYTHONPATH=${LIBERO_PLUS_ROOT}:${REPO_ROOT}" \
+    -e PYTHONDONTWRITEBYTECODE=1 \
+    -e PYTHONNOUSERSITE=1 \
+    -e MUJOCO_GL=egl \
+    -e PYOPENGL_PLATFORM=egl \
+    -e MUJOCO_EGL_DEVICE_ID=0 \
+    -e FFMPEG_THREADS=1 \
+    -e OMP_NUM_THREADS=1 \
+    -v "${REPO_ROOT}:${REPO_ROOT}:ro" \
+    -v "${RESULT_HOST}:${RESULT_HOST}" \
+    -v "${LIBERO_PLUS_ROOT}:${LIBERO_PLUS_ROOT}:ro" \
+    -v "${LIBERO_PLUS_CONFIG}:${LIBERO_PLUS_CONFIG}:ro" \
+    -w "$REPO_ROOT" \
+    "$LIBERO_PLUS_DOCKER_IMAGE" python3 "$@"
+}
+
 if [[ "$PLUS_MODE" -eq 1 ]]; then
   LIBERO_PLUS_ROOT="$(cd "$LIBERO_PLUS_ROOT" && pwd)"
   LIBERO_PLUS_CONFIG="$(cd "$LIBERO_PLUS_CONFIG" && pwd)"
   [[ -s "${LIBERO_PLUS_CONFIG}/config.yaml" ]] ||
     { echo "missing LIBERO-Plus config: ${LIBERO_PLUS_CONFIG}/config.yaml" >&2; exit 1; }
-  if [[ ! -x "$LIBERO_PLUS_PYTHON" ]]; then
-    echo "LIBERO-Plus Python is not executable: $LIBERO_PLUS_PYTHON" >&2
+  if [[ -n "$LIBERO_PLUS_PYTHON" ]]; then
+    if [[ ! -x "$LIBERO_PLUS_PYTHON" ]]; then
+      echo "LIBERO-Plus Python is not executable: $LIBERO_PLUS_PYTHON" >&2
+      exit 1
+    fi
+    LIBERO_PLUS_PYTHON="$("$LIBERO_PLUS_PYTHON" -c 'import sys; print(sys.executable)')"
+  elif ! docker image inspect "$LIBERO_PLUS_DOCKER_IMAGE" >/dev/null 2>&1; then
+    echo "missing LIBERO-Plus evaluator image: $LIBERO_PLUS_DOCKER_IMAGE" >&2
     exit 1
   fi
-  LIBERO_PLUS_PYTHON="$("$LIBERO_PLUS_PYTHON" -c 'import sys; print(sys.executable)')"
   LIBERO_PLUS_MANIFEST="${LIBERO_PLUS_ROOT}/libero/libero/benchmark/task_classification.json"
   [[ -s "$LIBERO_PLUS_MANIFEST" ]] ||
     { echo "missing LIBERO-Plus manifest: $LIBERO_PLUS_MANIFEST" >&2; exit 1; }
+  if [[ -n "$LIBERO_PLUS_SUBSET" ]]; then
+    LIBERO_PLUS_SUBSET="$(cd "$(dirname "$LIBERO_PLUS_SUBSET")" && pwd)/$(basename "$LIBERO_PLUS_SUBSET")"
+    [[ -s "$LIBERO_PLUS_SUBSET" ]] ||
+      { echo "missing LIBERO-Plus subset: $LIBERO_PLUS_SUBSET" >&2; exit 1; }
+    LIBERO_PLUS_SUBSET_SHA256="$(sha256sum "$LIBERO_PLUS_SUBSET" | awk '{print $1}')"
+    LIBERO_PLUS_SUBSET_ARGS=(
+      --libero-plus-subset "$LIBERO_PLUS_SUBSET"
+    )
+  fi
   count_args=(
     -m examples.LIBERO.libero_plus_manifest
     --manifest "$LIBERO_PLUS_MANIFEST"
@@ -230,10 +318,12 @@ if [[ "$PLUS_MODE" -eq 1 ]]; then
       --libero-plus-category "$LIBERO_PLUS_CATEGORY"
     )
   fi
+  if [[ -n "$LIBERO_PLUS_SUBSET" ]]; then
+    count_args+=(--subset "$LIBERO_PLUS_SUBSET")
+  fi
   EXPECTED_TRIALS="$(
     cd "$REPO_ROOT"
-    PYTHONDONTWRITEBYTECODE=1 \
-      "$LIBERO_PLUS_PYTHON" "${count_args[@]}"
+    run_libero_plus_python "${count_args[@]}"
   )"
   if [[ ! "$EXPECTED_TRIALS" =~ ^[0-9]+$ ]] || (( EXPECTED_TRIALS < 1 )); then
     echo "invalid LIBERO-Plus target count: $EXPECTED_TRIALS" >&2
@@ -284,9 +374,15 @@ ACTIVE_SERVER=""
 output_host() {
   local skip="$1"
   if [[ "$PLUS_MODE" -eq 1 ]]; then
-    printf '%s/results/libero_plus_zero_shot/%s/%s/%s/%s/skip%s' \
-      "$RESULT_HOST" "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" \
-      "$PLUS_CATEGORY_TAG" "$skip"
+    if [[ -n "$LIBERO_PLUS_RUN_TAG" ]]; then
+      printf '%s/results/libero_plus_zero_shot/%s/%s/%s/%s/%s/skip%s' \
+        "$RESULT_HOST" "$LIBERO_PLUS_RUN_TAG" "$RESULT_METHOD" "$TASK_NAME" \
+        "$RUN_NAME" "$PLUS_CATEGORY_TAG" "$skip"
+    else
+      printf '%s/results/libero_plus_zero_shot/%s/%s/%s/%s/skip%s' \
+        "$RESULT_HOST" "$RESULT_METHOD" "$TASK_NAME" "$RUN_NAME" \
+        "$PLUS_CATEGORY_TAG" "$skip"
+    fi
     return
   fi
   printf '%s/results/%s/%s/%s/skip%s' \
@@ -329,6 +425,12 @@ complete_output() {
       "$directory/summary.json" || return 1
     grep -Eq "\"selection_count\"[[:space:]]*:[[:space:]]*${EXPECTED_TRIALS}" \
       "$directory/summary.json" || return 1
+    if [[ -n "$LIBERO_PLUS_SUBSET" ]]; then
+      grep -Fq "\"path\": \"${LIBERO_PLUS_SUBSET}\"" \
+        "$directory/summary.json" || return 1
+      grep -Fq "\"sha256\": \"${LIBERO_PLUS_SUBSET_SHA256}\"" \
+        "$directory/summary.json" || return 1
+    fi
   fi
   if [[ "$METHOD" == "single" ]]; then
     grep -Eq '"anchor_stride"[[:space:]]*:[[:space:]]*1' \
@@ -447,15 +549,7 @@ fi
 if [[ "$PLUS_MODE" -eq 1 ]]; then
   (
     cd "$REPO_ROOT"
-    HOME="${RESULT_HOST}/home" \
-    XDG_CACHE_HOME="${RESULT_HOST}/cache" \
-    MPLCONFIGDIR="${RESULT_HOST}/cache/matplotlib" \
-    TMPDIR="${RESULT_HOST}/tmp" \
-    LIBERO_CONFIG_PATH="$LIBERO_PLUS_CONFIG" \
-    PYTHONPATH="${LIBERO_PLUS_ROOT}:${REPO_ROOT}:${PYTHONPATH:-}" \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONNOUSERSITE=1 \
-      "$LIBERO_PLUS_PYTHON" \
+    run_libero_plus_python \
       examples/LIBERO/verify_libero_plus_setup.py \
       --manifest "$LIBERO_PLUS_MANIFEST" >/dev/null
   ) ||
@@ -471,7 +565,7 @@ for skip in "${REQUESTED_SKIPS[@]}"; do
     MISSING_SKIPS+=("$skip")
   fi
 done
-echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK} libero_plus=${PLUS_MODE} category=${LIBERO_PLUS_CATEGORY:-all} trials=${EXPECTED_TRIALS}"
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK} libero_plus=${PLUS_MODE} category=${LIBERO_PLUS_CATEGORY:-all} subset=${LIBERO_PLUS_SUBSET:-none} run_tag=${LIBERO_PLUS_RUN_TAG:-none} trials=${EXPECTED_TRIALS}"
 echo "missing_skips=${MISSING_SKIPS[*]:-none}"
 if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
   exit 0
@@ -597,24 +691,12 @@ for skip in "${MISSING_SKIPS[@]}"; do
         --output "$host_output"
         --libero-plus-manifest "$LIBERO_PLUS_MANIFEST"
         "${LIBERO_PLUS_CATEGORY_ARGS[@]}"
+        "${LIBERO_PLUS_SUBSET_ARGS[@]}"
       )
       eval_status=0
       (
         cd "$REPO_ROOT"
-        HOME="${RESULT_HOST}/home" \
-        XDG_CACHE_HOME="${RESULT_HOST}/cache" \
-        MPLCONFIGDIR="${RESULT_HOST}/cache/matplotlib" \
-        TMPDIR="${RESULT_HOST}/tmp" \
-        MUJOCO_GL=egl \
-        PYOPENGL_PLATFORM=egl \
-        MUJOCO_EGL_DEVICE_ID="$GPU_ID" \
-        FFMPEG_THREADS=1 \
-        OMP_NUM_THREADS=1 \
-        LIBERO_CONFIG_PATH="$LIBERO_PLUS_CONFIG" \
-        PYTHONPATH="${LIBERO_PLUS_ROOT}:${REPO_ROOT}:${PYTHONPATH:-}" \
-        PYTHONDONTWRITEBYTECODE=1 \
-        PYTHONNOUSERSITE=1 \
-          "$LIBERO_PLUS_PYTHON" "${eval_args[@]}"
+        run_libero_plus_python "${eval_args[@]}"
       ) || eval_status=$?
     else
       eval_args+=(--output "$container_output")

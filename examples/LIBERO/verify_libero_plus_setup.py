@@ -17,6 +17,14 @@ from libero.libero.envs import OffScreenRenderEnv  # noqa: F401 - setup validati
 from examples.LIBERO.libero_plus_manifest import load_libero_plus_manifest
 
 
+def _runtime_bddl_path(root: Path, suite: str, name: str) -> Path:
+    """Match LIBERO-Plus ControlEnv's filename normalization."""
+
+    if "_view_" in name and "_initstate_" in name:
+        name = name.split("_view_", 1)[0]
+    return root / suite / f"{name}.bddl"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
@@ -56,7 +64,9 @@ def main() -> int:
                 f"{variant.suite} index {variant.variant_index} differs: "
                 f"{names[variant.variant_index]!r} != {variant.name!r}"
             )
-        bddl = bddl_root / variant.suite / f"{variant.name}.bddl"
+        bddl = _runtime_bddl_path(
+            bddl_root, variant.suite, variant.name
+        )
         if not bddl.is_file():
             raise FileNotFoundError(f"missing LIBERO-Plus BDDL: {bddl}")
         counts[variant.suite] += 1

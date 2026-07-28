@@ -59,10 +59,38 @@ PYTHONPATH="$LIBERO_PLUS_ROOT:$PWD" \
 The verifier checks every official manifest row against the installed
 `libero_task_map`, including the one-based/zero-based ID contract.
 
+To keep the host Python environment untouched, the same runner can instead use
+the dedicated evaluator image:
+
+```bash
+docker build \
+  -f docker/Dockerfile.libero_plus \
+  -t cao/vla-jepa-libero-plus-eval:py310-4976dc3 \
+  .
+
+scripts/run_full_skip_sweep_task_group.sh \
+  --method single \
+  --task-suite libero_spatial \
+  --task-id 0 \
+  --gpu 0 \
+  --workers 8 \
+  --libero-plus-root "$LIBERO_PLUS_ROOT" \
+  --libero-plus-docker-image \
+    cao/vla-jepa-libero-plus-eval:py310-4976dc3 \
+  --libero-plus-config "$LIBERO_PLUS_CONFIG" \
+  --libero-plus-category "Camera Viewpoints" \
+  --dry-run
+```
+
+The image adds only the two official LIBERO-Plus Python dependencies to the
+existing pinned LIBERO evaluator. The source tree, assets, configuration,
+caches, and results remain in explicitly mounted runtime directories.
+
 ## One canonical task
 
 The existing task-group runner starts the policy server in Docker and runs the
-simulator through the supplied LIBERO-Plus virtual environment:
+simulator through the supplied LIBERO-Plus virtual environment, or the
+containerized evaluator above:
 
 ```bash
 scripts/run_full_skip_sweep_task_group.sh \

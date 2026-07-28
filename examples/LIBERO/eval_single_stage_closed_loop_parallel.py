@@ -63,21 +63,38 @@ def main() -> int:
     )
     parser.add_argument("--libero-plus-manifest", type=Path, default=None)
     parser.add_argument("--libero-plus-category", default=None)
+    parser.add_argument("--libero-plus-subset", type=Path, default=None)
     args = parser.parse_args()
 
     if args.libero_plus_manifest is None:
-        if args.libero_plus_category is not None:
+        if (
+            args.libero_plus_category is not None
+            or args.libero_plus_subset is not None
+        ):
             raise ValueError(
-                "--libero-plus-category requires --libero-plus-manifest"
+                "LIBERO-Plus category/subset requires --libero-plus-manifest"
             )
         trials = 50 if args.trials is None else args.trials
     else:
+        manifest = load_libero_plus_manifest(args.libero_plus_manifest)
         variants = select_libero_plus_variants(
-            load_libero_plus_manifest(args.libero_plus_manifest),
+            manifest,
             args.task_suite,
             args.task_id,
             args.libero_plus_category,
         )
+        if args.libero_plus_subset is not None:
+            from examples.LIBERO.libero_plus_subset import (
+                load_subset,
+                select_subset_variants,
+            )
+
+            _, subset = load_subset(
+                args.libero_plus_subset,
+                manifest=manifest,
+                source_manifest=args.libero_plus_manifest,
+            )
+            variants = select_subset_variants(variants, subset)
         available = len(variants) - args.start_trial
         trials = available if args.trials is None else args.trials
         if trials > available:
@@ -153,6 +170,11 @@ def main() -> int:
                     command += [
                         "--libero-plus-category",
                         args.libero_plus_category,
+                    ]
+                if args.libero_plus_subset is not None:
+                    command += [
+                        "--libero-plus-subset",
+                        str(args.libero_plus_subset),
                     ]
             processes.append(
                 subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True)

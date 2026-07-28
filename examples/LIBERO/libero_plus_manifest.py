@@ -169,13 +169,29 @@ def main() -> int:
     parser.add_argument("--suite", choices=SUITES, required=True)
     parser.add_argument("--task-id", type=int, required=True)
     parser.add_argument("--category", choices=CATEGORIES, default=None)
+    parser.add_argument("--subset", type=Path, default=None)
     args = parser.parse_args()
+    manifest = load_libero_plus_manifest(args.manifest)
     selected = select_libero_plus_variants(
-        load_libero_plus_manifest(args.manifest),
+        manifest,
         args.suite,
         args.task_id,
         args.category,
     )
+    if args.subset is not None:
+        from examples.LIBERO.libero_plus_subset import (
+            load_subset,
+            select_subset_variants,
+        )
+
+        _, subset = load_subset(
+            args.subset,
+            manifest=manifest,
+            source_manifest=args.manifest,
+        )
+        selected = select_subset_variants(selected, subset)
+        if not selected:
+            raise ValueError("subset has no variants for the requested task group")
     print(len(selected))
     return 0
 

@@ -1,0 +1,14 @@
+FROM cao/vla-jepa-libero-eval:py310-libero-8f1084e
+
+USER root
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libmagickwand-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir \
+    Wand==0.6.13 \
+    scikit-image==0.21.0
+
+USER vlaeval

@@ -261,6 +261,11 @@ class SingleStageSkipPolicy:
 
     def _exact_action_head(self, batch_images, instructions, **kwargs) -> dict:
         kwargs.pop("output_mode", None)
+        inference_seed = kwargs.pop("inference_seed", None)
+        if inference_seed is not None:
+            torch.manual_seed(int(inference_seed))
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(int(inference_seed))
         result = self.vla.predict_action(
             batch_images=batch_images,
             instructions=instructions,

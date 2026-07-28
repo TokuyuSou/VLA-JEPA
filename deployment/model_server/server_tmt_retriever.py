@@ -251,6 +251,11 @@ class TMTVLAJEPAService:
         return np.where(mask, 0.5 * (value + 1.0) * (high - low) + low, value)
 
     def _exact(self, batch_images, instructions, with_tokens=False, **kwargs) -> dict:
+        inference_seed = kwargs.pop("inference_seed", None)
+        if inference_seed is not None:
+            torch.manual_seed(int(inference_seed))
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(int(inference_seed))
         result = self.vla.predict_action(
             batch_images=batch_images,
             instructions=instructions,

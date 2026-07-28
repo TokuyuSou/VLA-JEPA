@@ -19,7 +19,10 @@ from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 
 from deployment.model_server.tools.websocket_policy_client import WebsocketClientPolicy
-from examples.LIBERO.evaluation_targets import resolve_evaluation_targets
+from examples.LIBERO.evaluation_targets import (
+    exact_inference_seed,
+    resolve_evaluation_targets,
+)
 from examples.LIBERO.observation_centric_predictor.closed_loop import (
     PrechargedStepWeightedSkipPolicy,
 )
@@ -84,7 +87,7 @@ def _video_frame(primary: np.ndarray, wrist: np.ndarray, source: str) -> np.ndar
 def _environment(task, seed: int):
     bddl = Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
     environment = OffScreenRenderEnv(
-        bddl_file_name=bddl,
+        bddl_file_name=str(bddl),
         camera_heights=RESOLUTION,
         camera_widths=RESOLUTION,
     )
@@ -125,6 +128,7 @@ def evaluate(args: argparse.Namespace) -> None:
         trials=args.trials,
         libero_plus_manifest=args.libero_plus_manifest,
         libero_plus_category=args.libero_plus_category,
+        libero_plus_subset=args.libero_plus_subset,
     )
     client = WebsocketClientPolicy(args.host, args.port)
     metadata = client.get_server_metadata()
@@ -232,6 +236,12 @@ def evaluate(args: argparse.Namespace) -> None:
                                 "do_sample": False,
                                 "use_ddim": True,
                                 "num_ddim_steps": 10,
+                                "inference_seed": exact_inference_seed(
+                                    args.seed,
+                                    args.task_suite,
+                                    target,
+                                    step,
+                                ),
                             }
                         )
                         if needs_initial and initial_tokens is None:
@@ -257,6 +267,16 @@ def evaluate(args: argparse.Namespace) -> None:
                         "trial": trial,
                         "query_step": step,
                         "source": mode,
+                        "inference_seed": (
+                            exact_inference_seed(
+                                args.seed,
+                                args.task_suite,
+                                target,
+                                step,
+                            )
+                            if mode == "exact"
+                            else None
+                        ),
                         "latency_seconds": latency,
                     }
                     record.update(target.record_fields())
@@ -393,6 +413,7 @@ def build_argparser() -> argparse.ArgumentParser:
         default=None,
         help="optional exact category name; default evaluates all seven",
     )
+    parser.add_argument("--libero-plus-subset", type=Path, default=None)
     parser.add_argument("--output", type=Path, required=True)
     return parser
 
