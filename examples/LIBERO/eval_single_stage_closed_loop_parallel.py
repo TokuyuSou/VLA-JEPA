@@ -61,6 +61,12 @@ def main() -> int:
         default=None,
         help="fail before rollout if server metadata reports a different local path",
     )
+    parser.add_argument(
+        "--save-videos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="save MP4 files (default); --no-save-videos is supported by single_stage",
+    )
     parser.add_argument("--libero-plus-manifest", type=Path, default=None)
     parser.add_argument("--libero-plus-category", default=None)
     parser.add_argument("--libero-plus-subset", type=Path, default=None)
@@ -107,6 +113,8 @@ def main() -> int:
         raise ValueError("workers must be in [1, 8]; use 2 on a shared server")
     if not 0.0 <= args.skip_rate <= 1.0:
         raise ValueError("skip-rate must be in [0, 1]")
+    if not args.save_videos and args.backend != "single_stage":
+        raise ValueError("--no-save-videos currently requires --backend single_stage")
 
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
@@ -156,6 +164,8 @@ def main() -> int:
                 "--output",
                 str(shard),
             ]
+            if not args.save_videos:
+                command.append("--no-save-videos")
             if args.expected_local_precision is not None:
                 command += [
                     "--expected-local-precision",
@@ -203,19 +213,21 @@ def main() -> int:
         summaries.append(json.loads((shard / "summary.json").read_text(encoding="utf-8")))
         episodes.extend(read_jsonl(shard / "episodes.jsonl"))
         retrievals.extend(read_jsonl(shard / "retrievals.jsonl"))
-        for source in (shard / "videos").glob("*.mp4"):
-            destination = videos / source.name
-            if destination.exists():
-                raise FileExistsError(f"duplicate video while merging: {destination}")
-            source.replace(destination)
+        if args.save_videos:
+            for source in (shard / "videos").glob("*.mp4"):
+                destination = videos / source.name
+                if destination.exists():
+                    raise FileExistsError(f"duplicate video while merging: {destination}")
+                source.replace(destination)
 
     episodes.sort(key=lambda item: item["trial"])
     expected = list(range(args.start_trial, args.start_trial + trials))
     actual = [item["trial"] for item in episodes]
     if actual != expected:
         raise RuntimeError(f"merged trial indices differ: expected {expected}, got {actual}")
-    if len(list(videos.glob("*.mp4"))) != trials:
-        raise RuntimeError("video count does not match trial count")
+    expected_video_count = trials if args.save_videos else 0
+    if len(list(videos.glob("*.mp4"))) != expected_video_count:
+        raise RuntimeError("video count does not match the requested save mode")
     retrievals.sort(key=lambda item: (item["trial"], item["query_step"]))
 
     exact_queries = sum(item["usage"]["exact_queries"] for item in summaries)

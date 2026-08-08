@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -19,6 +19,22 @@ import torch.nn.functional as F
 BF8_DTYPE = torch.float8_e5m2
 BF8_MAX = float(torch.finfo(BF8_DTYPE).max)
 BF16 = torch.bfloat16
+
+# Operand formats a frozen table may select.  Schema-1 tables predate this and
+# are always e5m2/e5m2, so their execution path is unchanged.
+FP8_FORMATS = {
+    "e5m2": (torch.float8_e5m2, float(torch.finfo(torch.float8_e5m2).max)),
+    "e4m3": (torch.float8_e4m3fn, float(torch.finfo(torch.float8_e4m3fn).max)),
+}
+ACTIVATION_FORMATS = tuple(FP8_FORMATS) + ("bf16",)
+# Every integer weight format is uniform, symmetric and scaled only in the
+# epilogue, so a bit-serial LUT-GEMM unit can execute it directly with this many
+# bit-planes weighted 2^i.
+INTEGER_WEIGHT_BITS = {
+    "int8_per_tensor": 8, "int8_per_channel": 8, "int7_per_channel": 7,
+    "int6_per_channel": 6, "int5_per_channel": 5, "int4_per_channel": 4,
+}
+WEIGHT_FORMATS = ("e5m2", "e4m3") + tuple(INTEGER_WEIGHT_BITS)
 
 NUMERIC_CONTRACT = {
     "format": "OCP_E5M2",
@@ -128,26 +144,56 @@ def bf16_matmul(
 
 @dataclass(frozen=True)
 class ScaleTable:
-    """Validated frozen static scales produced by the offline evaluator."""
+    """Validated frozen static scales produced by the offline evaluator.
+
+    Schema 1 tables carry no format fields and are executed exactly as before:
+    E5M2 activations, E5M2 per-tensor weights scaled from ``scales``.  Schema 2
+    tables additionally name the operand formats and any per-tensor activation
+    override, so the closed loop executes whatever the offline evaluator froze
+    without any extra runner argument.
+    """
 
     path: Path
     utilization: float
     scales: dict[str, float]
+    activation_format: str = "e5m2"
+    weight_format: str = "e5m2"
+    activation_overrides: tuple[tuple[str, str], ...] = ()
+    amax: dict[str, float] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | Path) -> "ScaleTable":
         source = Path(path).resolve()
         payload = json.loads(source.read_text(encoding="utf-8"))
-        if payload.get("schema_version") != 1 or payload.get("format") != "OCP_E5M2":
+        schema = payload.get("schema_version")
+        if schema not in (1, 2):
             raise ValueError(f"unsupported ASIC scale table: {source}")
-        if payload.get("granularity") != "static_per_tensor":
-            raise ValueError("ASIC runtime requires static per-tensor scales")
+        if schema == 1 and payload.get("format") != "OCP_E5M2":
+            raise ValueError(f"unsupported ASIC scale table: {source}")
+        if not str(payload.get("granularity", "")).startswith("static_per_tensor"):
+            raise ValueError("ASIC runtime requires static per-tensor activation scales")
         if payload.get("rounding") != "round_to_nearest_even":
             raise ValueError("ASIC runtime requires round-to-nearest-even scales")
+        activation = payload.get("activation_format", "e5m2")
+        weight = payload.get("weight_format", "e5m2")
+        if activation not in ACTIVATION_FORMATS:
+            raise ValueError(f"unsupported activation format {activation!r}")
+        if weight not in WEIGHT_FORMATS:
+            raise ValueError(f"unsupported weight format {weight!r}")
+        overrides = tuple(
+            (str(k), str(v)) for k, v in payload.get("activation_overrides", {}).items()
+        )
+        for _, fmt in overrides:
+            if fmt not in ACTIVATION_FORMATS:
+                raise ValueError(f"unsupported activation override format {fmt!r}")
         scales = {str(name): float(value) for name, value in payload["scales"].items()}
         if not scales or any(not math.isfinite(value) or value <= 0 for value in scales.values()):
             raise ValueError("ASIC scale table contains a non-positive or non-finite scale")
-        return cls(source, float(payload["utilization"]), scales)
+        amax = {str(k): float(v) for k, v in payload.get("amax", {}).items()}
+        if weight in FP8_FORMATS and schema == 2 and not amax:
+            raise ValueError("float weight formats need the calibrated amax table")
+        return cls(source, float(payload["utilization"]), scales,
+                   activation, weight, overrides, amax)
 
     def scale(self, name: str) -> float:
         try:
@@ -155,10 +201,20 @@ class ScaleTable:
         except KeyError as error:
             raise KeyError(f"missing frozen ASIC scale {name!r}") from error
 
+    def format_for(self, name: str) -> str:
+        for pattern, fmt in self.activation_overrides:
+            if pattern in name:
+                return fmt
+        return self.activation_format
+
     @property
     def metadata(self) -> dict:
         return {
             **NUMERIC_CONTRACT,
+            "format": f"OCP_{self.activation_format.upper()}",
+            "activation_format": self.activation_format,
+            "weight_format": self.weight_format,
+            "activation_overrides": {k: v for k, v in self.activation_overrides},
             "scale_table": str(self.path),
             "scale_utilization": self.utilization,
             "scale_tensors": len(self.scales),
@@ -173,17 +229,58 @@ class AsicSimulator:
             raise ValueError("output_chunk must be positive")
         self.scales = scales
         self.output_chunk = int(output_chunk)
+        self._quantized_weights: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _operand(self, name: str, value: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = _bf16(value)
+        fmt = self.scales.format_for(name)
+        if fmt not in FP8_FORMATS:
+            return x, torch.ones((), dtype=BF16, device=x.device)
+        dtype, maximum = FP8_FORMATS[fmt]
         scale = torch.tensor(self.scales.scale(name), dtype=BF16, device=x.device)
-        encoded = (
-            _bf16(x / scale)
-            .clamp(-BF8_MAX, BF8_MAX)
-            .to(BF8_DTYPE)
-            .to(BF16)
-        )
+        encoded = _bf16(x / scale).clamp(-maximum, maximum).to(dtype).to(BF16)
         return encoded, scale
+
+    def _weight_operand(
+        self, name: str, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize a weight operand and cache it; weights are static.
+
+        Integer formats are data-free.  The returned scale is a scalar or a
+        ``[out]`` vector, both of which broadcast on the GEMM's output axis, so
+        the bias epilogue absorbs them and the K reduction is untouched.
+        """
+
+        cached = self._quantized_weights.get(name)
+        if cached is not None:
+            return cached
+        fmt = self.scales.weight_format
+        if fmt == "e5m2" and not self.scales.amax:
+            # Schema-1 table: reproduce the original path exactly.
+            result = self._operand(name, value)
+        elif fmt in FP8_FORMATS:
+            dtype, maximum = FP8_FORMATS[fmt]
+            reference = self.scales.amax[name]
+            scale = torch.tensor(
+                (reference / (maximum * self.scales.utilization)) if reference > 0.0 else 1.0,
+                dtype=BF16, device=value.device,
+            )
+            raw = _bf16(_bf16(value) / scale).clamp(-maximum, maximum).to(dtype).to(BF16)
+            result = (raw, scale)
+        else:
+            level = float(2 ** (INTEGER_WEIGHT_BITS[fmt] - 1) - 1)
+            w = value.detach().float()
+            if fmt.endswith("per_tensor"):
+                step = (w.abs().max() / level).clamp_min(1e-30)
+                result = (torch.round(w / step).clamp(-level, level).to(BF16), step.to(BF16))
+            else:
+                if w.ndim != 2:
+                    raise ValueError(f"per-channel weight must be 2-D, got {tuple(w.shape)}")
+                step = (w.abs().amax(dim=1, keepdim=True) / level).clamp_min(1e-30)
+                result = (torch.round(w / step).clamp(-level, level).to(BF16),
+                          step.squeeze(1).to(BF16))
+        self._quantized_weights[name] = result
+        return result
 
     def linear(
         self,
@@ -193,7 +290,7 @@ class AsicSimulator:
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         left, left_scale = self._operand(f"{name}.activation", value)
-        right, right_scale = self._operand(f"{name}.weight", weight)
+        right, right_scale = self._weight_operand(f"{name}.weight", weight)
         shape = left.shape
         product = bf16_matmul(
             left.reshape(-1, shape[-1]),

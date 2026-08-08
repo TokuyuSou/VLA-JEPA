@@ -59,3 +59,8 @@ Run the fast numerical smoke test inside the policy Docker environment:
 /persistent/envs/vla-jepa/bin/python \
   -m examples.LIBERO.asic_precision.verify_runtime --device cuda:0
 ```
+
+## Results
+
+- [CLOSED_LOOP_RESULTS.md](CLOSED_LOOP_RESULTS.md) — the original E5M2/E5M2 contract on LIBERO-10.
+- [INT8_E4M3_RESULTS.md](INT8_E4M3_RESULTS.md) — INT8 per-channel weights with E4M3 activations, all four suites, including the numerical contract of both arms and the verification that the closed-loop runtime is bit-identical to the offline evaluator.

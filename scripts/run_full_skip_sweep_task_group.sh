@@ -9,12 +9,13 @@ Usage:
     [--port N] [--workers N] [--skips CSV] [--pca-dim N]
     [--keys pca|whitened1bit]
     [--local-precision reference|asic_bf8_bf16] [--asic-scales PATH]
-    [--asic-output-chunk N]
+    [--asic-tag NAME] [--asic-output-chunk N]
     [--libero-plus-root PATH --libero-plus-python PATH]
     [--libero-plus-config PATH]
     [--libero-plus-docker-image IMAGE]
     [--libero-plus-category NAME]
     [--libero-plus-subset PATH] [--libero-plus-run-tag NAME]
+    [--no-save-videos]
     [--dry-run]
 
 Starts one policy server and evaluates every incomplete skip rate in CSV. Completed
@@ -50,6 +51,7 @@ PCA_DIM_SET=0
 KEYS_VARIANT=pca
 LOCAL_PRECISION=reference
 ASIC_SCALES=""
+ASIC_TAG="bf8_bf16"
 ASIC_OUTPUT_CHUNK=32
 ASIC_OUTPUT_CHUNK_SET=0
 LIBERO_PLUS_ROOT=""
@@ -59,6 +61,7 @@ LIBERO_PLUS_DOCKER_IMAGE=""
 LIBERO_PLUS_CATEGORY=""
 LIBERO_PLUS_SUBSET=""
 LIBERO_PLUS_RUN_TAG=""
+SAVE_VIDEOS=1
 DRY_RUN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -73,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --keys) KEYS_VARIANT="${2:?missing value for --keys}"; shift 2 ;;
     --local-precision) LOCAL_PRECISION="${2:?missing value for --local-precision}"; shift 2 ;;
     --asic-scales) ASIC_SCALES="${2:?missing value for --asic-scales}"; shift 2 ;;
+    --asic-tag) ASIC_TAG="${2:?missing value for --asic-tag}"; shift 2 ;;
     --asic-output-chunk)
       ASIC_OUTPUT_CHUNK="${2:?missing value for --asic-output-chunk}"
       ASIC_OUTPUT_CHUNK_SET=1
@@ -88,6 +92,7 @@ while [[ $# -gt 0 ]]; do
     --libero-plus-category) LIBERO_PLUS_CATEGORY="${2:?missing value for --libero-plus-category}"; shift 2 ;;
     --libero-plus-subset) LIBERO_PLUS_SUBSET="${2:?missing value for --libero-plus-subset}"; shift 2 ;;
     --libero-plus-run-tag) LIBERO_PLUS_RUN_TAG="${2:?missing value for --libero-plus-run-tag}"; shift 2 ;;
+    --no-save-videos) SAVE_VIDEOS=0; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -141,6 +146,10 @@ if [[ "$PLUS_MODE" -eq 1 && "$LOCAL_PRECISION" != "reference" ]]; then
   echo "the initial LIBERO-Plus zero-shot protocol requires reference precision" >&2
   exit 2
 fi
+if [[ "$SAVE_VIDEOS" -eq 0 && "$METHOD" != "single" ]]; then
+  echo "--no-save-videos currently requires --method single" >&2
+  exit 2
+fi
 if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   if [[ "$PCA_DIM_SET" -eq 0 && "$METHOD" == "single" ]]; then
     PCA_DIM=32
@@ -158,6 +167,10 @@ if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   fi
   if [[ "$METHOD" == "single" && "$KEYS_VARIANT" != "pca" ]]; then
     echo "ASIC single-stage mode requires float16 PCA keys" >&2
+    exit 2
+  fi
+  if [[ ! "$ASIC_TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+    echo "--asic-tag must be alphanumeric with . _ -" >&2
     exit 2
   fi
 elif [[ -n "$ASIC_SCALES" ]]; then
@@ -361,7 +374,15 @@ else
 fi
 if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   METHOD_TAG="${METHOD_TAG}-asic"
-  RUN_NAME="${RUN_NAME}_asic_bf8_bf16"
+  # The tag names the frozen numerical contract, so a run with different
+  # operand formats never lands in a directory holding another contract's
+  # results.  The default reproduces the original E5M2/E5M2 layout.
+  RUN_NAME="${RUN_NAME}_asic_${ASIC_TAG}"
+fi
+if [[ "$METHOD" == "single" ]]; then
+  VIDEO_LEGEND='"videos": "always_saved; blue border=exact, orange border=local"'
+else
+  VIDEO_LEGEND='"videos": "always_saved; blue border=full VLA-JEPA, orange border=TMT"'
 fi
 PLUS_CATEGORY_TAG="all_categories"
 if [[ -n "$LIBERO_PLUS_CATEGORY" && "$LIBERO_PLUS_CATEGORY" != "all" ]]; then
@@ -396,11 +417,20 @@ output_container() {
 }
 
 complete_output() {
-  local directory="$1" skip="$2"
+  local directory="$1" skip="$2" video_count
   [[ -s "$directory/summary.json" && -s "$directory/episodes.jsonl" ]] || return 1
   [[ "$(wc -l < "$directory/episodes.jsonl")" -eq "$EXPECTED_TRIALS" ]] || return 1
   [[ -s "$directory/retrievals.jsonl" && -d "$directory/videos" ]] || return 1
-  [[ "$(find "$directory/videos" -maxdepth 1 -type f -name '*.mp4' | wc -l)" -eq "$EXPECTED_TRIALS" ]] || return 1
+  video_count="$(find "$directory/videos" -maxdepth 1 -type f -name '*.mp4' | wc -l)"
+  if [[ "$SAVE_VIDEOS" -eq 1 ]]; then
+    [[ "$video_count" -eq "$EXPECTED_TRIALS" ]] || return 1
+    # The two evaluators word this field differently; check the one the
+    # selected method actually writes rather than only the single-stage text.
+    grep -Fq "$VIDEO_LEGEND" "$directory/summary.json" || return 1
+  else
+    [[ "$video_count" -eq 0 ]] || return 1
+    grep -Fq '"videos": "disabled"' "$directory/summary.json" || return 1
+  fi
   [[ ! -e "$directory/FAILED.json" ]] || return 1
   grep -Eq "\"task_suite\"[[:space:]]*:[[:space:]]*\"${TASK_SUITE}\"" \
     "$directory/summary.json" || return 1
@@ -531,8 +561,18 @@ for input in "${required[@]}"; do
 done
 if [[ "$LOCAL_PRECISION" == "asic_bf8_bf16" ]]; then
   scale_host="${RUNTIME_HOST}${ASIC_SCALES#/persistent}"
-  grep -Eq '"format"[[:space:]]*:[[:space:]]*"OCP_E5M2"' "$scale_host" ||
-    { echo "ASIC scale table is not OCP E5M2: $scale_host" >&2; exit 1; }
+  grep -Eq '"format"[[:space:]]*:[[:space:]]*"OCP_(E5M2|E4M3)"' "$scale_host" ||
+    { echo "ASIC scale table has an unsupported activation format: $scale_host" >&2; exit 1; }
+  grep -Eq '"rounding"[[:space:]]*:[[:space:]]*"round_to_nearest_even"' "$scale_host" ||
+    { echo "ASIC scale table is not round-to-nearest-even: $scale_host" >&2; exit 1; }
+  if grep -Eq '"schema_version"[[:space:]]*:[[:space:]]*2' "$scale_host"; then
+    grep -Eq '"weight_format"[[:space:]]*:[[:space:]]*"(e5m2|e4m3|int[45678]_per_(tensor|channel))"'       "$scale_host" ||
+      { echo "ASIC scale table has an unsupported weight format: $scale_host" >&2; exit 1; }
+    if [[ "$ASIC_TAG" == "bf8_bf16" ]]; then
+      echo "a schema-2 scale table needs an explicit --asic-tag naming its contract" >&2
+      exit 1
+    fi
+  fi
   if [[ "$METHOD" == "single" ]]; then
     grep -Fq "\"pca${PCA_DIM}.task${TASK_ID}.project.left\"" "$scale_host" ||
       { echo "ASIC scale table has no PCA${PCA_DIM} task${TASK_ID} scale" >&2; exit 1; }
@@ -565,7 +605,7 @@ for skip in "${REQUESTED_SKIPS[@]}"; do
     MISSING_SKIPS+=("$skip")
   fi
 done
-echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK} libero_plus=${PLUS_MODE} category=${LIBERO_PLUS_CATEGORY:-all} subset=${LIBERO_PLUS_SUBSET:-none} run_tag=${LIBERO_PLUS_RUN_TAG:-none} trials=${EXPECTED_TRIALS}"
+echo "method=${METHOD} suite=${TASK_SUITE} task=${TASK_ID} gpu=${GPU_ID} port=${PORT} pca_dim=${PCA_DIM} keys=${KEYS_VARIANT} local_precision=${LOCAL_PRECISION} asic_output_chunk=${ASIC_OUTPUT_CHUNK} save_videos=${SAVE_VIDEOS} libero_plus=${PLUS_MODE} category=${LIBERO_PLUS_CATEGORY:-all} subset=${LIBERO_PLUS_SUBSET:-none} run_tag=${LIBERO_PLUS_RUN_TAG:-none} trials=${EXPECTED_TRIALS}"
 echo "missing_skips=${MISSING_SKIPS[*]:-none}"
 if [[ "${#MISSING_SKIPS[@]}" -eq 0 || "$DRY_RUN" -eq 1 ]]; then
   exit 0
@@ -686,6 +726,9 @@ for skip in "${MISSING_SKIPS[@]}"; do
       --expected-local-precision "$LOCAL_PRECISION"
       --skip-rate "$skip" --seed 7 --num-steps-wait 10 --max-steps "$MAX_STEPS"
     )
+    if [[ "$SAVE_VIDEOS" -eq 0 ]]; then
+      eval_args+=(--no-save-videos)
+    fi
     if [[ "$PLUS_MODE" -eq 1 ]]; then
       eval_args+=(
         --output "$host_output"

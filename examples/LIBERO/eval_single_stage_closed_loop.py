@@ -198,14 +198,22 @@ def evaluate(args: argparse.Namespace) -> None:
         exact_queries = local_queries = exact_steps = local_steps = 0
         episode_retrieval_start = len(retrievals)
         success = False
-        video_path = output / "videos" / f"{target.video_stem}.mp4"
-        writer = imageio.get_writer(
-            video_path,
-            fps=10,
-            codec="libx264",
-            quality=8,
-            macro_block_size=None,
-            ffmpeg_log_level="error",
+        video_path = (
+            output / "videos" / f"{target.video_stem}.mp4"
+            if args.save_videos
+            else None
+        )
+        writer = (
+            imageio.get_writer(
+                video_path,
+                fps=10,
+                codec="libx264",
+                quality=8,
+                macro_block_size=None,
+                ffmpeg_log_level="error",
+            )
+            if video_path is not None
+            else None
         )
 
         try:
@@ -332,7 +340,8 @@ def evaluate(args: argparse.Namespace) -> None:
                         )
                     retrievals.append(record)
 
-                writer.append_data(_video_frame(primary, wrist, active_source))
+                if writer is not None:
+                    writer.append_data(_video_frame(primary, wrist, active_source))
                 physical_action = np.asarray(action_queue.popleft(), dtype=np.float32)
                 env_action = physical_action.copy()
                 env_action[6] = 1.0 - 2.0 * (physical_action[6] > 0.5)
@@ -345,7 +354,8 @@ def evaluate(args: argparse.Namespace) -> None:
                     success = True
                     break
         finally:
-            writer.close()
+            if writer is not None:
+                writer.close()
             env.close()
 
         executed_steps = exact_steps + local_steps
@@ -362,7 +372,9 @@ def evaluate(args: argparse.Namespace) -> None:
             "exact_steps": exact_steps,
             "local_steps": local_steps,
             "local_step_rate": local_steps / max(executed_steps, 1),
-            "video": str(video_path.relative_to(output)),
+            "video": (
+                None if video_path is None else str(video_path.relative_to(output))
+            ),
             "retrieval_records": len(retrievals) - episode_retrieval_start,
         }
         episode.update(target.record_fields())
@@ -404,7 +416,11 @@ def evaluate(args: argparse.Namespace) -> None:
             "mean_local_latency_seconds": total_local_seconds / max(local_queries, 1),
         },
         "server": {"host": args.host, "port": args.port, "metadata": metadata},
-        "videos": "always_saved; blue border=exact, orange border=local",
+        "videos": (
+            "always_saved; blue border=exact, orange border=local"
+            if args.save_videos
+            else "disabled"
+        ),
     }
     if target_set.libero_plus is not None:
         summary["libero_plus"] = target_set.libero_plus
@@ -431,6 +447,12 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-rate", type=float, required=True)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--num-steps-wait", type=int, default=10)
+    parser.add_argument(
+        "--save-videos",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="save annotated MP4 files (default); --no-save-videos disables encoding",
+    )
     parser.add_argument("--max-steps", type=int, default=0, help="0 uses the official suite limit")
     parser.add_argument(
         "--expected-local-precision",
